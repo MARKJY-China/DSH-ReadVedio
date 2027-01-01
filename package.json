@@ -1,0 +1,49 @@
+{
+  "name": "@local/dsh-video-read",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Read local video metadata, timestamped frames and audio with read_video for any DSH model.",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MARKJY-China/DSH-ReadVedio.git"
+  },
+  "homepage": "https://github.com/MARKJY-China/DSH-ReadVedio#readme",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "video-read.js",
+    "video-tool.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "test",
+    "docs",
+    "CHANGELOG.md",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "engines": {
+    "node": ">=22",
+    "dsh": "^0.3.0-rc.5"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "optionalDependencies": {
+    "@ffmpeg-installer/win32-x64": "4.1.0",
+    "@ffprobe-installer/win32-x64": "5.1.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "license": "MIT"
+}
