@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.0 — 2027-01-02
+
+- Added model-level Video / Codex permissions in the Models settings page. Every provider card gets a Video input extension listing all routable models; checking Video reveals Codex, and checking both persists `videoModels` / `codexModels` and exposes the new `video_read` tool for that provider/model. The core text/image checkboxes are untouched.
+- Subscription-plugin provider routes (`chatgpt-api`, `codex-chatgpt`, `sub2api`, `command-code`) keep their own `video_read`; this plugin skips registering a duplicate there.
+- Added a Codex-shaped regular function tool `video_read`: `action: metadata|read`, opaque repeatable `video_id`, `frames.fps/size/crop`, `modalities`, optional audio options, and metadata/read results. `read_video` remains available.
+- Made optional fields tolerant: frames-only calls ignore an incidental `audio` object and audio-only calls ignore `frames`; `path` and `video_id` can coexist, preferring the ID.
+- Added in-process metadata and identical-read result caches keyed by canonical path, file mtime/size and read parameters; file changes invalidate them. This is not a persistent index or a per-frame decode cache.
+- Added a client plugin half using the official `settings.models.provider-card` extension area, a volatile plugin Config schema (`@deepseek-ai/schemastery`), and 3 new tests (20 total) covering video_id mapping, permission gating and cache hits.
+
 ## 0.4.0 — 2027-01-01
 
 - Added a pi-ai native audio bridge for `efgpt-free` / `gpt-6.3-astra` on the Responses protocol. Upstream probes showed Chat Completions ignored `input_audio` (both raw base64 and data URL), while Responses `input_audio.audio_url` was received and transcribed a hidden random phrase.

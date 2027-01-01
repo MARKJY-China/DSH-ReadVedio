@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "通用视频读取",
-    "description": "为 DSH 的所有模型添加 read_video 工具。它直接读取本地视频：返回丰富元数据，并按时间段返回带时间戳的 JPEG 帧和音轨。音频支持 balanced、speech、original 质量及采样率/声道/音轨选择。当前模型声明音频输入时（例如订阅插件的 ChatGPT API / GPT-6.3 Astra），音轨以原生 input_audio 交付；否则返回经过校验的 WAV 附件。交付方式会明确报告。Windows x64 下随插件提供 FFmpeg 和 ffprobe，也可用 DSH_FFMPEG/DSH_FFPROBE 或 PATH 覆盖。不会改动订阅插件原有的 video_read 工具。"
+    "description": "为 DSH 的所有模型添加本地视频读取工具 read_video，并在模型设置页的 Provider 卡片中增加“视频 / Codex”权限：所有可路由模型都可勾选；勾选 Codex 后额外提供 Codex 形状的 video_read 工具（metadata/read、video_id、frames.fps/size/crop、音视频 modality）。read_video 返回丰富元数据、带时间戳的 JPEG 帧和音轨；音频支持 balanced、speech、original 及采样率/声道/音轨选择，满足条件时以原生 input_audio 交付，否则回退经过校验的 WAV 附件。Windows x64 下随插件提供 FFmpeg 和 ffprobe。不会修改 DSH 本体或订阅插件。"
   }
 }

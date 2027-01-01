@@ -2,11 +2,13 @@
 
 为 DSH 的所有模型添加通用 **`read_video`** 工具：先读取本地视频元数据，再按时间段抽取带时间戳的 JPEG 画面和 WAV 音轨。读取核心从 `@eddyskywalker/dsh-chatgpt-subscription` 的本地 `video_read` 实现中提取，本身不依赖订阅线路；若当前模型声明了音频输入（例如订阅插件的 ChatGPT API → GPT-6.3 Astra），或命中本插件经实机验证的 pi-ai 音频桥（efgpt-free / GPT-6.3 Astra → Responses），工具会把音轨作为原生 `input_audio` 交付，否则回退 WAV 附件。
 
+0.5.0 起，模型设置页还会在每个 Provider 卡片内提供“视频输入 / 视频 / Codex”权限。勾选视频后再勾选 Codex，插件会给该模型提供 Codex 形状的普通函数工具 **`video_read`**（`metadata` / `read` 两阶段、不透明 `video_id`、`frames.fps/size/crop` 和音视频 modality）。
+
 ## 与原插件的区别
 
 - 原插件提供 `video_read`，只对特定线路上的 GPT-6.3 Astra 开放，并配合 Responses API 的客户端 `video_read` 协议工作。
-- 本插件提供 **`read_video`**，是普通 DSH 工具；任意模型都可以在正常函数调用中使用。工具名故意不同，原插件继续启用也不会重名。
-- 本插件不修改原订阅插件，也不要求卸载它。
+- 本插件保留 **`read_video`**，是普通 DSH 工具；任意模型都可以在正常函数调用中使用。0.5.0 新增的 `video_read` 也是普通函数工具，但只在模型设置页同时勾选“视频”和“Codex”的 provider/model 上暴露。
+- 本插件不修改原订阅插件，也不要求卸载它。订阅插件的 `codex-chatgpt`、`chatgpt-api`、`sub2api`、`command-code` 线路已有自己的 `video_read`；本插件在这些 Provider 上不重复提供同名工具（即使勾选 Codex 也不会额外暴露），以免同名冲突。其他 Provider 的勾选不受影响。
 
 ## 能力
 
@@ -19,10 +21,16 @@
 - 单次最多 64 帧、300 秒音轨，帧率最高 8 fps，帧长边最高 2048 px。
 - 不复制原视频；只把请求范围内的帧和音轨保存为 DSH 附件。
 - WAV 写入可回写临时文件后再校验发布，RIFF/data 长度正确；解析器按块遍历，能处理 LIST/JUNK 等可选块与奇数长度填充。
+- 模型设置页的 Provider 卡片扩展区提供“视频输入”面板：所有可路由模型都列在其中，可逐个勾选“视频”；勾选后显示“Codex”复选框。配置保存到本插件，修改即时生效。
+- `video_read` 支持 Codex 形状的 `metadata` / `read` 两阶段调用：metadata 返回不透明 `video_id` 和视频元数据；read 可按 `frames.fps`、`frames.size`、`frames.crop` 及 `modalities` 读取片段。重复的 metadata/read 请求命中进程内结果缓存。
 
 ## 安装与启用
 
 在 DSH 的 **插件 → 添加插件** 中选择本地目录 `dsh-video-read`。启用 **本地视频读取** 后，下一次模型步骤就能看到 `read_video`。
+
+安装或更新后，打开 **设置 → 模型**。每个 Provider 卡片内的 **视频输入** 区会列出该 Provider 的可路由模型：先勾选 **视频**，随后会出现 **Codex**；勾选 Codex 后，该 provider/model 会在下一次模型步骤获得 `video_read` 工具。选择保存在插件配置的 `videoModels` / `codexModels`（`provider/model` 字符串数组）中，并由 DSH 的模型设置保存流程持久化。
+
+DSH 原版的文本/图片复选框属于核心 UI，没有逐模型插件插槽；本插件使用 Models 设置页官方开放的 `settings.models.provider-card` 扩展区，因此不会修改 DSH 本体，也不会伪装原版 `inputModalities`。
 
 本插件在 Windows x64 上随依赖安装 FFmpeg 和 ffprobe，不需要系统 PATH。解析顺序是：
 
@@ -53,6 +61,35 @@
   "modalities": ["frames", "audio"]
 }
 ```
+
+### Codex 风格 `video_read`
+
+当某模型同时勾选“视频”和“Codex”时，它还会获得 Codex 形状的普通函数工具 `video_read`。先读取元数据：
+
+```json
+{ "action": "metadata", "path": "D:\\Media\\demo.mp4" }
+```
+
+结果会返回 `video_id`（不透明 ID）和元数据。随后用这个 ID 读取片段：
+
+```json
+{
+  "action": "read",
+  "video_id": "vid1_...",
+  "start_seconds": 10,
+  "end_seconds": 20,
+  "modalities": ["frames", "audio"],
+  "frames": { "fps": 1, "size": { "width": 768, "height": 432 } },
+  "audio": { "quality": "balanced" }
+}
+```
+
+- `frames` 采用 Codex 的 `{ fps, size, crop }` 形状；`modalities` 默认 `["frames"]`，可设为 `["frames"]`、`["audio"]` 或两者。
+- 首次 metadata 可以用 `path` 获取 `video_id`；之后只需 `video_id`。两者都是可选字段，同时提供时优先 `video_id`。
+- `audio` / `frames` 只有在对应 modality 被请求时才传递到底层；只请求 `frames` 时附带无关的 `audio` 对象不会报错，反之亦然。
+- `video_id` 是路径的稳定不透明编码，可在同一会话或后续调用中重复引用；它不是安全边界，能调用 `read_video` 的文件路径规则同样适用。
+- metadata 与相同参数的 read 结果在插件进程内按“路径 + 文件 mtime/size + 参数”缓存，最多保留 32 条元数据和 32 条 read 结果；文件变化会使对应缓存失效。这是进程内结果缓存，不是持久索引或逐帧解码缓存。
+- `video_read` 是 Codex 形状的普通 DSH 函数工具，不是 Responses API 的原生 `video_read` 工具类型。e-flowcode 的原生 `video_read` 工具声明实测返回 400；本实现不依赖该协议，因此任意勾选模型都能通过正常函数调用使用它。
 
 ### 参数
 
@@ -110,7 +147,9 @@
 - 原生音频必须经过两条已核实路径之一：当前模型/线路在 `inputModalities` 中声明 `audio`，或实际 pi-ai 适配器满足本插件已验证的路由表（provider + model + protocol + baseURL）。不会仅凭模型名称判定能力。原生 `auto` 会把音频字节内联发送给当前模型供应商；只对信任的模型/线路使用，不想发送时选 `mode: "attachment"`。
 - `chatgpt-api` 路径依赖订阅插件 2.14.0 的 `audio_read result:` 工具结果投影约定；`efgpt-free` 路径依赖 DSH `dsh-llm-pi-ai` 的 `streamWithSnapshot`/pi-ai `onPayload` 和 `llm.registration` 内部接口。DSH/pi-ai 升级后需重新核对；若接口变化，`supports()` 会返回 false 或请求明确失败，不会静默声称听到了。本插件不修改订阅插件。
 - 绝对路径可读取 DSH 进程有权访问的本机文件；没有额外的目录白名单。
-- 多时间点/多片段、精确帧编号/PTS、智能选帧、故事板、频谱图和缓存等更高级能力仍未实现；逐项状态见 `docs/IMPLEMENTATION_REPORT.md`。
+- 多时间点/多片段、精确帧编号/PTS、智能选帧、故事板和频谱图等更高级能力仍未实现；`video_read` 的 metadata/read 结果有进程内缓存，但不是持久索引或逐帧解码缓存。逐项状态见 `docs/IMPLEMENTATION_REPORT.md`。
+- 原生 Responses `video_read` 工具类型仍不可用于 e-flowcode：仅添加 `{"type":"video_read"}` 工具声明会得到 400。当前的 Codex 选项是本地函数工具模拟，不是原生协议。
+- 订阅插件的 `chatgpt-api`、`codex-chatgpt`、`sub2api`、`command-code` 线路由订阅插件自己提供 `video_read`；本插件在 `codexEnabled` 中主动跳过这些 Provider，避免两个插件在同一个 Agent 上注册同名工具。本插件不修改或关闭订阅插件的工具。
 
 ## 开发与验证
 
@@ -118,6 +157,6 @@
 node --test test/video-read.test.js
 ```
 
-测试会使用随附 FFmpeg 生成合成视频，覆盖元数据、抽帧、音轨、WAV 块和长度检查、音频预设/转换、模型能力探测、原生音频块与回退、pi-ai 路由协议/baseURL 校验、工具音频块转占位符、Responses `input_audio` 替换、路径解析及范围限制。
+测试会使用随附 FFmpeg 生成合成视频，覆盖元数据、抽帧、音轨、WAV 块和长度检查、音频预设/转换、模型能力探测、原生音频块与回退、pi-ai 路由协议/baseURL 校验、工具音频块转占位符、Responses `input_audio` 替换、路径解析及范围限制。0.5.0 增加 `video_read` 的 `video_id`、Codex 形状 frames 参数映射、可选参数容错、缓存命中和视频/Codex 权限门槛测试（共 20 项）。
 
 代码基于上游 `@eddyskywalker/dsh-chatgpt-subscription` 的 MIT 许可实现，来源与许可证见 `THIRD_PARTY_NOTICES.md`。

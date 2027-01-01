@@ -1,8 +1,17 @@
 import { isAbsolute, resolve } from 'node:path'
+import z from '@deepseek-ai/schemastery'
 import { createPiAiAudioBridge } from './pi-ai-audio-bridge.js'
+import { createVideoReadTool, VIDEO_READ_TOOL_NAME } from './video-read-tool.js'
 import { createReadVideoTool, ReadVideoError } from './video-tool.js'
 
 export const inject = ['tools', 'attachments']
+export const Config = z.object({
+  videoModels: z.array(z.string()).default([]).volatile(),
+  codexModels: z.array(z.string()).default([]).volatile(),
+})
+// These routes are served by dsh-chatgpt-subscription's own video_read. Do
+// not offer a second definition with the same name on the same Agent.
+const SUBSCRIPTION_VIDEO_READ_PROVIDERS = new Set(['codex-chatgpt', 'chatgpt-api', 'sub2api', 'command-code'])
 
 function withoutQuotes(value) {
   const trimmed = value.trim()
@@ -14,8 +23,24 @@ function withoutQuotes(value) {
   return trimmed
 }
 
-export function apply(ctx) {
+export function apply(ctx, config = {}) {
   const audioBridge = createPiAiAudioBridge(ctx)
+  const configuredList = field => {
+    const raw = config?.[field]
+    const value = Array.isArray(raw) ? raw : raw?.get?.()
+    return Array.isArray(value) ? value : []
+  }
+  const codexEnabled = agent => {
+    try {
+      const selection = agent?.model?.current?.()
+      if (typeof selection?.provider !== 'string' || typeof selection?.model !== 'string') return false
+      if (SUBSCRIPTION_VIDEO_READ_PROVIDERS.has(selection.provider)) return false
+      const key = `${selection.provider}/${selection.model}`
+      return configuredList('videoModels').includes(key) && configuredList('codexModels').includes(key)
+    } catch {
+      return false
+    }
+  }
   const resolvePath = (input, exec) => {
     const value = withoutQuotes(input)
     if (value === '') throw new ReadVideoError('path must be a non-empty string.', 'VIDEO_READ_INVALID_PATH')
@@ -91,5 +116,12 @@ export function apply(ctx) {
   }
 
   const tool = createReadVideoTool(ctx.attachments, { resolvePath, resolveAudioCapability })
+  const videoReadTool = createVideoReadTool(tool, { resolvePath })
   ctx.effect(() => ctx.tools.register(tool), 'dsh-video-read: register read_video')
+  if (typeof ctx.tools.include === 'function') {
+    ctx.effect(() => ctx.tools.include({
+      get: (name, agent) => name === VIDEO_READ_TOOL_NAME && codexEnabled(agent) ? videoReadTool : undefined,
+      getAll: agent => codexEnabled(agent) ? [videoReadTool] : [],
+    }), 'dsh-video-read: expose video_read for Codex-enabled models')
+  }
 }

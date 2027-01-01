@@ -1,8 +1,8 @@
 {
   "name": "@local/dsh-video-read",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
-  "description": "Read local video metadata, timestamped frames and audio with read_video for any DSH model; delivers native input_audio when the model supports it.",
+  "description": "Read local video metadata, timestamped frames and audio with read_video; add model-level Video/Codex permissions and a Codex-shaped video_read tool for any DSH model.",
   "type": "module",
   "repository": {
     "type": "git",
@@ -11,14 +11,17 @@
   "homepage": "https://github.com/MARKJY-China/DSH-ReadVedio#readme",
   "exports": {
     ".": "./index.js",
+    "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
     "./package.json": "./package.json"
   },
   "files": [
     "index.js",
+    "client.js",
     "pi-ai-audio-bridge.js",
     "video-read.js",
+    "video-read-tool.js",
     "video-tool.js",
     "cordis.patch.yml",
     "locale/*.json",
@@ -37,7 +40,19 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings-models",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-api-remotes"
+      ]
     }
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "~3.20.1"
   },
   "optionalDependencies": {
     "@ffmpeg-installer/win32-x64": "4.1.0",

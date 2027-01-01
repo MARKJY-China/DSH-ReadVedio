@@ -1,6 +1,6 @@
 import { after, before, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, utimes } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply } from '../index.js'
@@ -9,6 +9,12 @@ import {
   prepareAudioMessages,
   replaceAudioTokens,
 } from '../pi-ai-audio-bridge.js'
+import {
+  createVideoReadTool,
+  decodeVideoId,
+  encodeVideoId,
+  VIDEO_READ_SUMMARY_PREFIX,
+} from '../video-read-tool.js'
 import {
   AUDIO_READ_BRIDGE_PREFIX,
   MAX_NATIVE_WAV_BYTES,
@@ -621,4 +627,205 @@ test('the plugin accepts a verified pi-ai route when resolveModelInfo lacks audi
   assert.equal(value.audio.delivery.audio_input_supported, true)
   assert.equal(value.audio.delivery.transport, 'pi-ai-audio-bridge')
   assert.equal(value.audio.delivery.effective_mode, 'native')
+})
+
+test('video_read uses opaque IDs and maps Codex-shaped frame options onto the reader', async () => {
+  const path = 'C:\\Videos\\测试 clip.mp4'
+  const videoId = encodeVideoId(path)
+  assert.equal(decodeVideoId(videoId), path)
+  assert.throws(() => decodeVideoId(path), error => error.code === 'VIDEO_READ_INVALID_VIDEO_ID')
+  assert.throws(() => decodeVideoId('vid1_***'), error => error.code === 'VIDEO_READ_INVALID_VIDEO_ID')
+
+  const calls = []
+  const baseTool = {
+    timeoutMs: 1234,
+    async execute(args) {
+      calls.push(args)
+      if (args.metadata_only === true) {
+        return { path: args.path, metadata: { duration_seconds: 12, has_audio: true } }
+      }
+      return {
+        path: args.path,
+        start_seconds: args.start_seconds ?? 0,
+        end_seconds: args.end_seconds ?? 10,
+        fps: args.fps ?? 1,
+        frames: [],
+      }
+    },
+    output: {
+      render: (_args, value) => [
+        {
+          type: 'text',
+          text: READ_VIDEO_SUMMARY_PREFIX + JSON.stringify(
+            value.metadata !== undefined
+              ? { path: value.path, metadata: value.metadata }
+              : {
+                path: value.path,
+                start_seconds: value.start_seconds,
+                end_seconds: value.end_seconds,
+                fps: value.fps,
+                frame_timestamps: [],
+              },
+          ),
+        },
+        { type: 'text', text: 'tail' },
+      ],
+    },
+  }
+  const tool = createVideoReadTool(baseTool)
+  assert.equal(tool.name, 'video_read')
+  assert.equal(tool.timeoutMs, 1234)
+  const metadata = await tool.execute(
+    { action: 'metadata', path },
+    { signal: new AbortController().signal },
+  )
+  assert.equal(calls[0].path, path)
+  assert.equal(calls[0].metadata_only, true)
+  assert.equal(metadata.video_id, videoId)
+  assert.equal(metadata.action, 'metadata')
+  const rendered = tool.output.render({}, metadata)
+  assert.ok(rendered[0].text.startsWith(VIDEO_READ_SUMMARY_PREFIX))
+  const summary = JSON.parse(rendered[0].text.slice(VIDEO_READ_SUMMARY_PREFIX.length))
+  assert.equal(summary.video_id, videoId)
+  assert.equal(summary.action, 'metadata')
+  assert.equal(rendered[1].text, 'tail')
+
+  const read = await tool.execute({
+    action: 'read',
+    video_id: metadata.video_id,
+    start_seconds: 2,
+    end_seconds: 4,
+    modalities: ['frames', 'audio'],
+    frames: {
+      fps: 2,
+      size: { width: 320, height: 180 },
+      crop: { x: 1, y: 2, width: 3, height: 4 },
+    },
+    audio: { quality: 'speech' },
+  }, { signal: new AbortController().signal })
+  assert.equal(calls[1].path, path)
+  assert.equal(calls[1].fps, 2)
+  assert.equal(calls[1].width, 320)
+  assert.equal(calls[1].height, 180)
+  assert.deepEqual(calls[1].crop, { x: 1, y: 2, width: 3, height: 4 })
+  assert.deepEqual(calls[1].audio, { quality: 'speech' })
+  assert.equal(read.video_id, videoId)
+  assert.equal(read.action, 'read')
+  await tool.execute({
+    action: 'read',
+    video_id: metadata.video_id,
+    path,
+    start_seconds: 0,
+    end_seconds: 1,
+    modalities: ['frames'],
+    frames: { fps: 1 },
+    audio: { quality: 'speech' },
+  }, { signal: new AbortController().signal })
+  assert.equal('audio' in calls[2], false)
+  await tool.execute({
+    action: 'read',
+    video_id: metadata.video_id,
+    start_seconds: 0,
+    end_seconds: 1,
+    modalities: ['audio'],
+    frames: { fps: 3, size: { width: 100, height: 50 } },
+    audio: { quality: 'speech' },
+  }, { signal: new AbortController().signal })
+  assert.equal('fps' in calls[3], false)
+  assert.equal('width' in calls[3], false)
+  assert.deepEqual(calls[3].audio, { quality: 'speech' })
+  await assert.rejects(
+    () => tool.execute({ action: 'play', path }, { signal: new AbortController().signal }),
+    error => error.code === 'VIDEO_READ_INVALID_ACTION',
+  )
+  await assert.rejects(
+    () => tool.execute({ action: 'metadata' }, { signal: new AbortController().signal }),
+    error => error.code === 'VIDEO_READ_INVALID_SOURCE',
+  )
+})
+
+test('video_read is exposed only when both Video and Codex are enabled for the current model', async () => {
+  let included
+  const videos = []
+  const codex = []
+  const ctx = {
+    attachments: attachments(),
+    get(name) {
+      return name === 'workingDirectory' ? { get: session => session.cwd } : undefined
+    },
+    tools: {
+      register() {
+        return () => {}
+      },
+      include(registry) {
+        included = registry
+        return () => {}
+      },
+    },
+    effect(setup) {
+      return setup()
+    },
+  }
+  apply(ctx, {
+    videoModels: { get: () => videos },
+    codexModels: { get: () => codex },
+  })
+  const agentFor = (provider, model) => ({
+    model: { current: () => ({ provider, model }) },
+  })
+  const active = agentFor('efgpt-free', 'gpt-6.3-astra')
+  assert.equal(included.get('video_read', active), undefined)
+  videos.push('efgpt-free/gpt-6.3-astra')
+  assert.equal(included.get('video_read', active), undefined)
+  codex.push('efgpt-free/gpt-6.3-astra')
+  assert.equal(included.get('video_read', active)?.name, 'video_read')
+  assert.deepEqual(included.getAll(active).map(tool => tool.name), ['video_read'])
+  assert.equal(included.get('video_read', agentFor('efgpt-free', 'gpt-6.2-sol')), undefined)
+  videos.push('chatgpt-api/gpt-6.3-astra')
+  codex.push('chatgpt-api/gpt-6.3-astra')
+  assert.equal(included.get('video_read', agentFor('chatgpt-api', 'gpt-6.3-astra')), undefined)
+})
+
+test('video_read reuses metadata and identical segment results while the file is unchanged', async () => {
+  let metadataCalls = 0
+  let readCalls = 0
+  const baseTool = {
+    timeoutMs: 1000,
+    async execute(args) {
+      if (args.metadata_only === true) {
+        metadataCalls += 1
+        return { path: args.path, metadata: { duration_seconds: 3, has_audio: true } }
+      }
+      readCalls += 1
+      return {
+        path: args.path,
+        start_seconds: args.start_seconds ?? 0,
+        end_seconds: args.end_seconds ?? 10,
+        fps: args.fps ?? 1,
+        frames: [],
+      }
+    },
+  }
+  const tool = createVideoReadTool(baseTool, { resolvePath: value => value })
+  const signal = new AbortController().signal
+  const metadata = await tool.execute({ action: 'metadata', path: video }, { signal })
+  await tool.execute({ action: 'metadata', path: video }, { signal })
+  assert.equal(metadataCalls, 1)
+  const readArgs = {
+    action: 'read',
+    video_id: metadata.video_id,
+    start_seconds: 0,
+    end_seconds: 1,
+    modalities: ['frames'],
+    frames: { fps: 1 },
+  }
+  await tool.execute(readArgs, { signal })
+  await tool.execute(readArgs, { signal })
+  assert.equal(readCalls, 1)
+  const changed = new Date(Date.now() + 5000)
+  await utimes(video, changed, changed)
+  await tool.execute({ action: 'metadata', path: video }, { signal })
+  await tool.execute(readArgs, { signal })
+  assert.equal(metadataCalls, 2)
+  assert.equal(readCalls, 2)
 })

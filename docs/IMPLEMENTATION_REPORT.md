@@ -1,11 +1,11 @@
 # read_video 优化实施报告
 
 - 日期：2027-01-01
-- 插件版本：0.4.0（本文前段记录 0.2.0 修复批次；0.3.0 与 0.4.0 原生音频批次见文末）
+- 插件版本：0.5.0（本文前段记录 0.2.0 修复批次；0.3.0 音频、0.4.0 音频桥与 0.5.0 Codex 视频批次见文末）
 - 验证环境：DSH 0.3.0-rc.5，Windows x64
 - 本轮范围：优先修复 WAV 正确性，再做低风险的音频质量、交付状态与元数据增强。
 
-> **0.4.0 更新**：新增 efgpt-free / GPT-6.3 Astra 的 Responses API 原生音频桥，并完成隐藏短语端到端实测；Chat Completions 不接收音频。0.3.0 的 chatgpt-api 路径仍保持。
+> **0.5.0 更新**：新增模型级“视频 / Codex”权限（Provider 卡片扩展区）与 Codex 形状的 `video_read` 工具；不修改 DSH 核心的文本/图片复选框。0.4.0 的 efgpt-free Responses 音频桥仍保持。
 
 ## 现状 → 证据 → 模块 → 最小改动 → 验收
 
@@ -188,3 +188,51 @@ DSH `0.3.0-rc.5` 自身的限制也逐层核对过：
 - 桥接依赖 DSH `0.3.0-rc.5` 的 `llm.registration`、`PiAiAdapter.streamWithSnapshot` 及 pi-ai `onPayload` 内部接口；DSH/pi-ai 升级后应重跑 17 项测试和上述盲测。
 - `gpt-6.2-sol` 在切换后只验证了 Responses 文本，没有验证其音频或图片；`efgpt` / `efgpt-cc` 等其他 provider 未切换也未验证。
 - `auto` 的原生路径会把 WAV 内联发送给当前模型供应商；不愿发送音频时选 `audio.mode: "attachment"`。本次测试音频长度约 4.4 秒，体积约 54 KB MP4；大文件受既有 50 MiB data URL / 300 秒音频上限约束。
+
+## 0.5.0 模型视频权限与 Codex 风格 video_read
+
+### 需求与扩展点
+
+用户要求在 DSH 原版模型配置列表增加“视频”选项，勾选后出现“Codex”，勾选 Codex 后为模型提供 `video_read` 工具；所有模型都可勾选。
+
+核对 `@deepseek-ai/dsh-client-ui-settings-models` 源码后确认：原版 `ModelInputTypes.tsx` 的文本/图片复选框写死在核心 UI 中，没有逐模型插件插槽；官方扩展点只有 `settings.models.provider-card`（每个 Provider 卡片的扩展区）和 `settings.models.footer`。经确认采用 Provider 卡片扩展区，不修改 DSH 本体。
+
+### 实现
+
+- Host 新增 `Config`（依赖 `@deepseek-ai/schemastery ~3.20.1`）：
+  - `videoModels: string[]`、`codexModels: string[]`，均为 `.volatile()`，元素是 `provider/model`。修改后插件即时生效，无需重启。
+- 新增 `client.js` 并在 `package.json` 声明 `dsh.client`：
+  - 注册 `settings.models.provider-card`，按 Provider 的 `adapterNs` 分发；先注册 `llm-pi-ai`，并从 `ctx.remote.llm.listConfigurableProviders()` 收集其余 settings namespace（当前包括 `llm-deepseek`、`llm-deepseek-account`）。
+  - 通过 `ctx.remote.models.catalog()` 列出该 Provider 的全部可路由模型；每个模型显示“视频”复选框，勾选后显示“Codex”。
+  - 状态读写走 `ctx.configForms.get('dsh-video-read')`：`form.mutate` 原子写入 `videoModels` / `codexModels`。禁用/只读状态、保存失败、无模型和 catalog 错误都有本地化提示；样式使用 `--dsw-alias-*` 主题 token。
+  - 界面字典通过 `ctx.locale` 注册；中英文可用，其余内置语言暂用英文回退。
+- `index.js`：
+  - 使用 `ctx.tools.include({ get, getAll })` 动态提供 `video_read`；只有当前 Agent 的 `agent.model.current()` 的 `provider/model` 同时在 `videoModels` 和 `codexModels` 中时才暴露。旧的 `read_video` 仍全局可用。
+  - 跳过订阅插件拥有的 `codex-chatgpt`、`chatgpt-api`、`sub2api`、`command-code` Provider，避免与订阅插件的同名 `video_read` 冲突；其他 Provider 不受影响。
+  - 未修改 DSH 的 `inputModalities`，也没有把视频伪装成原生 DSH 模态。
+- 新增 `video-read-tool.js`：
+  - 工具名 `video_read`，参数 `action: metadata|read`、可选 `video_id` / `path`、`start_seconds`、`end_seconds`、`modalities`、`frames: { fps, size, crop }`、可选 `audio`。
+  - `metadata` 返回元数据与 `video_id`；`read` 复用现有 ffprobe/ffmpeg 读取器。`video_id` 为 `vid1_` + canonical path 的 base64url，稳定可重复引用，不是安全边界。同时提供 path 和 video_id 时优先 video_id。
+  - 兼容模型自动填充可选字段：仅当 modalities 包含 `frames` 才把 `frames` 映射到底层 fps/尺寸/裁剪；仅当 modalities 包含 `audio` 才传递 `audio`。因此仅请求 frames 时附带 audio 对象会被忽略，不再报 `audio options were provided but modalities does not include "audio"`。
+  - 进程内缓存：metadata 与 read 各最多 32 条。key 包含 canonical path、文件 `mtimeMs`/`size`（read 还包含完整底层参数）；文件变化自然失效。这是结果缓存，不是持久索引或逐帧解码缓存。
+- 这是一个 **Codex 形状的普通 DSH 函数工具**，不是 Responses API 的原生 `video_read` 工具类型。此前实测 e-flowcode 在 `/v1/responses` 仅添加 `{"type":"video_read"}` 工具声明就返回 400（client/server、stream/non-stream 均试过），因此不能用原生协议；本地普通函数工具可对所有勾选模型使用。
+
+### 验证
+
+- 自动测试：`node --test test/video-read.test.js` 共 **20 项全部通过**。0.5.0 新增：
+  - `video_id` 编码/解码与无效 ID 拒绝；
+  - Codex 形状 `frames.fps/size/crop` 到底层读取器的映射；
+  - frames-only 附带 audio 被忽略、audio-only 附带 frames 被忽略、path+video_id 并存优先 ID；
+  - 仅视频+Codex 同时勾选时暴露 `video_read`；
+  - 相同 metadata/read 调用命中缓存，不重复调用底层读取器。
+- 配置保存：真实 DSH 模型设置页操作后，profile `cordis.patch.yml` 的 `dsh-video-read.config` 已写入 `videoModels` 与 `codexModels`（用户实测勾选了 efgpt-free / efgpt / efgpt-cc 的 5 个模型）。客户端 Slot 注册已确认包含 `llm-pi-ai`、`llm-deepseek`、`llm-deepseek-account`。
+- 用户在另一个会话中通过 efgpt-free 实测 `video_read` 成功，并反馈 frames-only + audio 参数的小问题；该问题已按上节修复并由自动测试覆盖。
+- 缓存验证：测试中两次 metadata 调用只触发 1 次底层 execute，两次相同 read 只触发 1 次；修改文件 mtime/size 会得到不同 key。缓存不跨插件重启保留。
+
+### 已知边界
+
+- “视频/Codex”选项位于 Provider 卡片扩展区，不在原版文本/图片 fieldset 内部；这是 DSH 原版 UI 没有逐模型插槽所致。所有在模型目录中可路由的模型都会列出，可逐个勾选。
+- 订阅插件拥有的 `codex-chatgpt`、`chatgpt-api`、`sub2api`、`command-code` 线路由其自己提供 `video_read`；本插件对这些 Provider 主动跳过（即使勾选 Codex 也不重复注册），避免同名工具冲突。当前 profile 的权限仅启用 efgpt 线路。
+- 原生 Responses `video_read` / `input_video_reference` 仍不可用于 e-flowcode；本工具是协议形状模拟，不是服务端原生视频工具。
+- `video_id` 是路径的不透明编码，不提供访问控制；仍受 `read_video` 的本地文件读取权限边界约束。
+- 缓存是进程内结果缓存，不提供跨重启索引、随机 seek 索引或逐帧缓存；不同参数即使覆盖相同帧也会按不同 key 重新解码。
