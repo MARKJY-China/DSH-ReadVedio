@@ -5,6 +5,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply } from '../index.js'
 import {
+  createPiAiAudioBridge,
+  prepareAudioMessages,
+  replaceAudioTokens,
+} from '../pi-ai-audio-bridge.js'
+import {
   AUDIO_READ_BRIDGE_PREFIX,
   MAX_NATIVE_WAV_BYTES,
   NATIVE_AUDIO_MEDIA_TYPE,
@@ -426,6 +431,7 @@ test('the plugin resolves the current route audio capability through llm.resolve
   assert.equal(calls[0].signal, signal)
   assert.equal(value.audio.delivery.effective_mode, 'native')
   assert.equal(value.audio.delivery.audio_input_supported, true)
+  assert.equal(value.audio.delivery.transport, 'dsh-audio-block')
 })
 
 test('range limits reject oversized frame and audio requests with a readable reason', () => {
@@ -457,4 +463,162 @@ test('a missing path fails before attempting to decode', async () => {
     ),
     error => error.code === 'VIDEO_READ_NOT_FOUND',
   )
+})
+
+test('pi-ai bridge requires the verified provider, model, protocol and base URL', () => {
+  let descriptor = {
+    api: 'openai-responses',
+    baseUrl: 'https://e-flowcode.cc/v1',
+  }
+  const adapter = {
+    current: () => ({ models: { getModel: () => descriptor } }),
+    streamWithSnapshot: async function* () {},
+  }
+  const ctx = {
+    on() {
+      return () => {}
+    },
+    get(name) {
+      if (name !== 'llm') return undefined
+      return {
+        registration(provider) {
+          return provider === 'efgpt-free' ? { adapter } : undefined
+        },
+      }
+    },
+  }
+  const bridge = createPiAiAudioBridge(ctx)
+  assert.equal(bridge.supports('efgpt-free', 'gpt-6.3-astra'), true)
+  assert.equal(bridge.supports('efgpt-free', 'gpt-6.2-sol'), false)
+  assert.equal(bridge.supports('other-provider', 'gpt-6.3-astra'), false)
+  descriptor = { ...descriptor, api: 'openai-completions' }
+  assert.equal(bridge.supports('efgpt-free', 'gpt-6.3-astra'), false)
+  descriptor = { ...descriptor, api: 'openai-responses', baseUrl: 'https://example.invalid/v1' }
+  assert.equal(bridge.supports('efgpt-free', 'gpt-6.3-astra'), false)
+  descriptor = {
+    api: 'openai-responses',
+    baseUrl: 'https://e-flowcode.cc/v1',
+    input: ['text', 'image', 'audio'],
+  }
+  assert.equal(bridge.supports('efgpt-free', 'gpt-6.3-astra'), false)
+})
+
+test('pi-ai bridge moves tool audio into a user placeholder and replaces it in the Responses payload', async () => {
+  const audio = { attachmentId: 'audio-1', mediaType: 'audio/wav', bytes: 4 }
+  const messages = [
+    { role: 'user', content: [{ type: 'text', text: 'watch this' }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'reading' }] },
+    {
+      role: 'tool',
+      toolCallId: 'call-1',
+      content: [
+        { type: 'text', text: 'audio_read result' },
+        { type: 'audio', attachment: audio },
+        { type: 'file', attachment: { attachmentId: 'wav-file', name: 'video.wav', bytes: 4 } },
+      ],
+    },
+    { role: 'tool', toolCallId: 'call-2', content: [{ type: 'text', text: 'other tool result' }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'done' }] },
+  ]
+  const loaded = []
+  const prepared = await prepareAudioMessages(messages, async block => {
+    loaded.push(block.attachment.attachmentId)
+    return 'data:audio/wav;base64,AA=='
+  }, { prefix: '__bridge_test_' })
+  assert.equal(prepared.changed, true)
+  assert.deepEqual(loaded, ['audio-1'])
+  assert.equal(prepared.messages.length, messages.length + 1)
+  assert.equal(prepared.messages.some(message =>
+    message.content?.some?.(block => block.type === 'audio')), false)
+  assert.equal(prepared.messages.find(message => message.role === 'tool' && message.toolCallId === 'call-1')
+    .content.some(block => block.type === 'file'), true)
+  const synthetic = prepared.messages.find(message =>
+    message.role === 'user' && message.content.some(block => block.text === 'Audio returned by read_video:'))
+  assert.deepEqual([...prepared.tokens.keys()], ['__bridge_test_0__'])
+  assert.deepEqual(synthetic.content.slice(1), [{ type: 'text', text: '__bridge_test_0__' }])
+  assert.equal(prepared.messages.indexOf(synthetic), 4)
+
+  const payload = {
+    input: [
+      { role: 'user', content: [{ type: 'input_text', text: 'watch this' }] },
+      {
+        role: 'user',
+        content: [
+          { type: 'input_text', text: 'Audio returned by read_video:' },
+          { type: 'input_text', text: '__bridge_test_0__' },
+        ],
+      },
+    ],
+  }
+  const replaced = replaceAudioTokens(payload, prepared.tokens, prepared.prefix)
+  assert.deepEqual(replaced.input[1].content, [
+    { type: 'input_text', text: 'Audio returned by read_video:' },
+    { type: 'input_audio', audio_url: 'data:audio/wav;base64,AA==' },
+  ])
+  assert.deepEqual(payload.input[1].content[1], { type: 'input_text', text: '__bridge_test_0__' })
+  assert.throws(
+    () => replaceAudioTokens({
+      input: [{ role: 'user', content: [{ type: 'input_text', text: '__bridge_test_0__ __bridge_test_0__' }] }],
+    }, prepared.tokens, prepared.prefix),
+    /duplicate audio placeholder/,
+  )
+})
+
+test('the plugin accepts a verified pi-ai route when resolveModelInfo lacks audio', async () => {
+  let registered
+  const adapter = {
+    current: () => ({
+      models: {
+        getModel: (provider, model) => provider === 'efgpt-free' && model === 'gpt-6.3-astra'
+          ? { api: 'openai-responses', baseUrl: 'https://e-flowcode.cc/v1' }
+          : undefined,
+      },
+    }),
+    streamWithSnapshot: async function* () {},
+  }
+  const ctx = {
+    attachments: attachments(),
+    get(name) {
+      if (name === 'llm') {
+        return {
+          async resolveModelInfo(provider, model) {
+            return { provider, model, inputModalities: ['text', 'image'] }
+          },
+          registration(provider) {
+            return provider === 'efgpt-free' ? { adapter } : undefined
+          },
+        }
+      }
+      if (name === 'workingDirectory') return { get: session => session.cwd }
+      return undefined
+    },
+    on() {
+      return () => {}
+    },
+    tools: {
+      register(tool) {
+        registered = tool
+        return () => {}
+      },
+    },
+    effect(setup) {
+      return setup()
+    },
+  }
+  apply(ctx)
+  const value = await registered.execute(
+    { path: video, start_seconds: 0, end_seconds: 1, modalities: ['audio'] },
+    {
+      signal: new AbortController().signal,
+      agent: {
+        session: {
+          cwd: directory,
+          requestContext: () => ({ provider: 'efgpt-free', model: 'gpt-6.3-astra' }),
+        },
+      },
+    },
+  )
+  assert.equal(value.audio.delivery.audio_input_supported, true)
+  assert.equal(value.audio.delivery.transport, 'pi-ai-audio-bridge')
+  assert.equal(value.audio.delivery.effective_mode, 'native')
 })

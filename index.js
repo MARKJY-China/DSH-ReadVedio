@@ -1,4 +1,5 @@
 import { isAbsolute, resolve } from 'node:path'
+import { createPiAiAudioBridge } from './pi-ai-audio-bridge.js'
 import { createReadVideoTool, ReadVideoError } from './video-tool.js'
 
 export const inject = ['tools', 'attachments']
@@ -14,6 +15,7 @@ function withoutQuotes(value) {
 }
 
 export function apply(ctx) {
+  const audioBridge = createPiAiAudioBridge(ctx)
   const resolvePath = (input, exec) => {
     const value = withoutQuotes(input)
     if (value === '') throw new ReadVideoError('path must be a non-empty string.', 'VIDEO_READ_INVALID_PATH')
@@ -67,14 +69,23 @@ export function apply(ctx) {
     try {
       const info = await llm.resolveModelInfo(provider, model, signal)
       const supported = Array.isArray(info?.inputModalities) && info.inputModalities.includes('audio')
+      if (supported) {
+        return { audio_input_supported: true, provider, model, transport: 'dsh-audio-block' }
+      }
+      if (audioBridge.supports(provider, model)) {
+        return { audio_input_supported: true, provider, model, transport: 'pi-ai-audio-bridge' }
+      }
       return {
-        audio_input_supported: supported,
+        audio_input_supported: false,
         provider,
         model,
-        ...(supported ? {} : { reason: 'model_does_not_advertise_audio_input' }),
+        reason: 'model_does_not_advertise_audio_input',
       }
     } catch (error) {
       if (signal?.aborted === true) throw error
+      if (audioBridge.supports(provider, model)) {
+        return { audio_input_supported: true, provider, model, transport: 'pi-ai-audio-bridge' }
+      }
       return { audio_input_supported: null, provider, model, reason: 'model_info_unavailable' }
     }
   }

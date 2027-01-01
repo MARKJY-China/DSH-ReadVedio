@@ -125,6 +125,7 @@ function audioDelivery(requestedMode, capability, audioBytes, maxNativeBytes) {
   const base = {
     requested_mode: requestedMode,
     audio_input_supported: typeof supported === 'boolean' ? supported : null,
+    ...(typeof capability?.transport === 'string' ? { transport: capability.transport } : {}),
     ...route,
   }
   if (requestedMode === 'attachment') {

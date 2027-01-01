@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0 — 2027-01-01
+
+- Added a pi-ai native audio bridge for `efgpt-free` / `gpt-6.3-astra` on the Responses protocol. Upstream probes showed Chat Completions ignored `input_audio` (both raw base64 and data URL), while Responses `input_audio.audio_url` was received and transcribed a hidden random phrase.
+- Added an explicit verified-route check: the bridge is enabled only when the live pi-ai model's provider, model, protocol (`openai-responses`) and base URL match a verified route and the adapter exposes `streamWithSnapshot`. It is not inferred solely from the model name. The desktop profile's `efgpt-free` `api` is now `openai-responses`; text calls for `gpt-6.3-astra` and `gpt-6.2-sol` were verified.
+- `audio.delivery` now reports `transport` (`dsh-audio-block` or `pi-ai-audio-bridge`). Existing routes without audio capability still fall back to `attachment_only` with the original reasons.
+- The bridge moves audio blocks out of tool results into request-local user placeholders and swaps those placeholders for Responses `input_audio` parts at `onPayload`; it never silently drops a placeholder. A WAV attachment remains in the tool result for compatibility.
+- Expanded the suite to 17 tests, including protocol/baseURL gating, placeholder transformation, payload replacement, and capability use when `resolveModelInfo` lacks `audio`.
+
 ## 0.3.0 — 2027-01-01
 
 - Added capability-aware native audio delivery. `read_video` queries `llm.resolveModelInfo` for the current provider/model and checks whether `inputModalities` includes `audio`.

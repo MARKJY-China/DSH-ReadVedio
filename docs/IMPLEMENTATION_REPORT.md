@@ -1,11 +1,11 @@
 # read_video 优化实施报告
 
 - 日期：2027-01-01
-- 插件版本：0.3.0（本文前段记录 0.2.0 修复批次，0.3.0 原生音频批次见文末）
+- 插件版本：0.4.0（本文前段记录 0.2.0 修复批次；0.3.0 与 0.4.0 原生音频批次见文末）
 - 验证环境：DSH 0.3.0-rc.5，Windows x64
 - 本轮范围：优先修复 WAV 正确性，再做低风险的音频质量、交付状态与元数据增强。
 
-> **0.3.0 更新**：A03 原生音频输入已针对 ChatGPT API / GPT-6.3 Astra 实现并完成隐藏短语实机验证。下文标注“0.2.0 未实施”的 A03 / T03 属于基线记录；当前状态见文末“0.3.0 原生音频输入链路”。
+> **0.4.0 更新**：新增 efgpt-free / GPT-6.3 Astra 的 Responses API 原生音频桥，并完成隐藏短语端到端实测；Chat Completions 不接收音频。0.3.0 的 chatgpt-api 路径仍保持。
 
 ## 现状 → 证据 → 模块 → 最小改动 → 验收
 
@@ -38,7 +38,7 @@
 
 命令：`node --test test/video-read.test.js`
 
-- 0.2.0 批次 9 项全部通过（0 失败）；0.3.0 当前 14 项全部通过。
+- 0.2.0 批次 9 项全部通过（0 失败）；0.3.0 为 14 项；0.4.0 当前 17 项全部通过。
 - 新增/覆盖：1 秒纯音频 WAV 头、2 秒帧+音频、标准库可读的 RIFF/data 长度、LIST/JUNK 可选块与奇数填充、不可用的 `native` 模式、无效音轨、音频参数缺少 `audio` modality、`balanced`/`speech`/`original` 的采样率与声道、转换标志、delivery 字段、路径解析、范围限制。
 - 人工独立检查：Python `wave.open` 对 1 秒输出得到 `getnframes() == 24000`，逐块读出的真实帧数也是 24,000；RIFF=48,070，`data`=48,000。
 - 固定测试素材在测试创建时由随附 FFmpeg 生成，不使用用户的私人视频。
@@ -114,3 +114,77 @@
 - `chatgpt-api` 的桥接依赖订阅插件把 `audio_read result:` 工具结果中的音频块投影为 `input_audio` 的约定（2.14.0 已核对）；若订阅插件以后更改该实现，可能需要更新兼容标记。
 - 原生 `auto` 会把音频数据内联发送给当前模型供应商。不希望音频被发送时，应选 `audio.mode: "attachment"`；该模式只返回 WAV 附件。
 - 没有音频输入模态的模型仍只能收到附件，不能声称“听到了”。
+
+## 0.4.0 efgpt-free / GPT-6.3 Astra 原生音频适配
+
+### 证据与限制层级
+
+2027-01-01 在 DSH desktop profile 中通过 credentials 解析 `EFGPT_FREE_API_KEY`（临时探针不输出密钥），直接请求 `https://e-flowcode.cc/v1`：
+
+| 请求 | 返回 | 结论 |
+| --- | --- | --- |
+| `GET /models` | 200；`gpt-6.3-astra` 的 `supported_endpoint_types` 为 `["openai-response","chat-completions"]` | 端点可列出；模型元数据不声明音频模态，不能据此判断 audio 能力 |
+| `POST /chat/completions` 纯文本 | 200；`OK`；`prompt_tokens=11` | Chat Completions 文本正常 |
+| `POST /chat/completions` + `input_audio.input_audio.data`（原始 base64） | 200；模型回答“没有收到音频”；`prompt_tokens=65` | 该协议下模型没有收到可听音频 |
+| `POST /chat/completions` + 同样内容的 data URL | 200；模型回答“没有收到音频”；`prompt_tokens=65` | 换成 data URL 仍未收到音频 |
+| `POST /responses` + `input_audio.audio_url`（data URL） | 200；正确转写隐藏短语；`input_tokens=167`、`output_tokens=44` | 上游 Responses API 支持原生音频 |
+| `POST /responses`（`gpt-6.2-sol`，纯文本） | 200；`OK` | 切换协议未破坏另一模型的 Responses 文本 |
+
+音频测试素材是 Windows SAPI 合成的隐藏英文短语 `ginger cobalt harbor 59`，提示词与测试文件名不含该短语。上游 Responses 返回 `The hidden phrase is ginger cobalt harbor 五十九。`。该探测证明 `efgpt-free` 的音频限制在 **Chat Completions 协议**；同一账号的 **Responses API 支持音频**。
+
+DSH `0.3.0-rc.5` 自身的限制也逐层核对过：
+
+1. `dsh-llm-pi-ai` 的 `MODALITIES = Object.keys({ text: true, image: true })`，provider 配置 schema 的 `input` 数组只允许 `text`/`image`。
+2. `PiAiAdapter.modelInfo()` / `resolveModel()` 直接展开 `model.input` 作为 `inputModalities`；`efgpt-free` 的模型配置为 `input: [text, image]`，所以即使上游 Responses 能收音频，`resolveModelInfo` 仍返回 `["text","image"]`。
+3. `dsh-llm-pi-ai` 的 `userContent()` 只 `switch` 了 `text` 和 `image`，其他块（包括 `audio`）落到 `default: break`，会被静默丢弃。
+4. 安装的 pi-ai `1.9.0` 的 `openai-completions` 实现没有 audio 分支，并把非 text 内容项当作 `image_url` 转换；仅修改模型名或源生声明并不能打通。
+
+因此不能把 `audio_input_supported` 硬编码为 true，也不能仅凭模型名称放行。实现改为：先信 `inputModalities`；当它没有 audio 时，仅对经实机验证且当前真实适配器协议/baseURL 匹配的路由启用受控桥接。
+
+### 改动
+
+- 新增 `pi-ai-audio-bridge.js`：
+  - `VERIFIED_PI_AI_AUDIO_ROUTES` 只记录一个已实测组合：provider `efgpt-free`、model `gpt-6.3-astra`、api `openai-responses`、baseURL `https://e-flowcode.cc/v1`。
+  - `supports()` 每次从活着的 `llm.registration(provider).adapter` 读取模型描述，要求 api 为 `openai-responses`、baseURL 匹配、模型自身还没有声明 audio，并且 adapter 提供 `streamWithSnapshot`。改回 `openai-completions`、换 provider 或换 baseURL 都会自动失去桥接资格。
+  - 监听 `llm/stream`，仅当路由通过上述核验且消息里真的有 `audio` 块时拦截；以 AsyncLocalStorage 保存本次调用的范围，包装 `PiAiAdapter.streamWithSnapshot`（包装方式参考 MIT 许可的 `huhu23333/dsh-astra-audio-input` v0.3.0）。
+  - 在请求级把 tool 结果中的音频块搬出：连续 tool 结果组之后插入一条合成 user 消息，文本以 `Audio returned by read_video:` 开头并含随机 token；原 tool 消息去掉 audio 块但保留 text/file 块。若一条 user 消息本身带 audio 块则原位替换为 token。
+  - 在 pi-ai 的 `onPayload` 阶段，将 Responses `input[]` 里 user 消息的 `input_text` token 拆分为 `{ "type": "input_audio", "audio_url": "data:audio/wav;base64,…" }`，保留前后文本位置。任何遗留或重复的 token 会抛错，绝不静默丢音频；原始 payload 不被修改。
+  - 卸载时通过 `ctx.effect` 恢复 adapter 的 `streamWithSnapshot`。
+- `index.js`：在 `inputModalities` 没有 audio 时再调用 `audioBridge.supports(provider, model)`；命中则返回 `audio_input_supported: true`、`transport: "pi-ai-audio-bridge"`，否则保持 false/unknown 和原有降级原因。直接由 DSH 声明 audio 的路径新增 `transport: "dsh-audio-block"`。
+- `video-tool.js`：`audio.delivery` 新增 `transport`；`effective_mode`、`delivery_status`、回退原因和内联上限语义与 0.3.0 相同。
+- `C:\Users\Administrator\.dsh\profiles\desktop\cordis.patch.yml`：只把 `llm-pi-ai.providers.efgpt-free.api` 从 `openai-completions` 改为 `openai-responses`（`baseURL`、`apiKeyEnv` 与模型列表不变）。改前的完整备份在 `.work/cordis.patch.before-efgpt-audio.yml`（临时文件，不随包发布）。
+- 回退方法：把 profile 中上述 `api` 改回 `openai-completions`。桥的 `supports()` 会因实际协议不匹配自动禁用，`read_video` 自动回到 `attachment_only`。回退前的有效 profile 片段：
+
+  ```yaml
+  - id: llm-pi-ai
+    name: "@deepseek-ai/dsh-llm-pi-ai"
+    config:
+      providers:
+        efgpt-free:
+          apiKeyEnv: EFGPT_FREE_API_KEY
+          api: openai-responses
+          baseURL: https://e-flowcode.cc/v1
+          models: [ ... ]
+  ```
+
+- 没有修改 DSH 源码、`app.asar`、全局 fetch 或 pi-ai 包本身。
+
+### 实机验证
+
+- 重新加载 `include:dsh-video-read` 前，排除了仅把配置切到 Responses 就能成功的前提：切换后 `llm.resolveModelInfo('efgpt-free','gpt-6.3-astra').inputModalities` 仍是 `["text","image"]`；DSH 路由的 `adapter_info.api` 已变为 `openai-responses`。
+- 通过真实 `ctx.llm.stream`（经 pi-ai adapter）验证协议切换后的文本：`gpt-6.3-astra` 返回 `OK`、`finish.kind: "stop"`；`gpt-6.2-sol` 也返回 `OK`、`finish.kind: "stop"`。
+- 端到端盲测：临时探针在已注册工具表中取得当前 `read_video`，传入 `efgpt-free` / `gpt-6.3-astra` 的 session `requestContext`，调用 `read_video({ path: "…/.work/efgpt-audio-video.mp4", start_seconds: 0, end_seconds: 4.4, modalities: ["audio"] })`，渲染其工具结果后，再用真实 `ctx.llm.stream` 以同一 provider/model 发送该段历史。返回：
+  - `delivery`: `requested_mode: "auto"`、`audio_input_supported: true`、`transport: "pi-ai-audio-bridge"`、`provider: "efgpt-free"`、`model: "gpt-6.3-astra"`、`effective_mode: "native"`、`delivery_status: "native_audio_block_returned"`、`fallback_reason: null`
+  - `content_types`: `["text","text","audio","file"]`
+  - 模型回答：`ginger cobalt harbor 59`（与隐藏短语完全一致；此前同路径运行还返回过 `ginger cobalt harbor fifty-nine`）
+  - `finish`: `{"kind":"stop"}`；最终运行 `usage`: `inputTokens: 1280`, `outputTokens: 31`, `totalTokens: 1311`
+- 自动测试：`node --test test/video-read.test.js` 共 17 项全部通过。新增的用例覆盖：只有匹配的 provider/model/api/baseURL 才允许桥接、模型已声明 audio 时不由桥接重复处理、工具 audio 块到合成 user 占位符的迁移、`onPayload` 中 `input_audio` 替换、缺失/重复 token 的错误路径、以及 `resolveModelInfo` 没有 audio 时 `read_video` 通过 bridge 能力进入 native 路径。
+- 既有非音频模型路径的自动降级测试仍在：`audio_input_supported: false` 时 `auto` 保持 `attachment_only`，`native` 明确报错。
+
+### 已知边界
+
+- 桥接只对已验证的 `efgpt-free` / `gpt-6.3-astra` / `openai-responses` 路由生效。其他 provider、模型或其他协议即使名字相同也不会自动启用；需要各自通过上游盲测后再加入 `VERIFIED_PI_AI_AUDIO_ROUTES`。
+- DSH 内置的 `resolveModelInfo().inputModalities` 仍然是 `text`/`image`；音频桥是 `read_video` 的能力来源，不会欺骗 DSH 的其他模型能力判断。后续若 DSH 原生支持 pi-ai 音频，这里会在模型声明 audio 后自动跳过桥接。
+- 桥接依赖 DSH `0.3.0-rc.5` 的 `llm.registration`、`PiAiAdapter.streamWithSnapshot` 及 pi-ai `onPayload` 内部接口；DSH/pi-ai 升级后应重跑 17 项测试和上述盲测。
+- `gpt-6.2-sol` 在切换后只验证了 Responses 文本，没有验证其音频或图片；`efgpt` / `efgpt-cc` 等其他 provider 未切换也未验证。
+- `auto` 的原生路径会把 WAV 内联发送给当前模型供应商；不愿发送音频时选 `audio.mode: "attachment"`。本次测试音频长度约 4.4 秒，体积约 54 KB MP4；大文件受既有 50 MiB data URL / 300 秒音频上限约束。
