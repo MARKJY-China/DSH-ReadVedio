@@ -1,7 +1,7 @@
 # read_video 优化实施报告
 
 - 日期：2027-01-01
-- 插件版本：0.5.0（本文前段记录 0.2.0 修复批次；0.3.0 音频、0.4.0 音频桥与 0.5.0 Codex 视频批次见文末）
+- 插件版本：0.5.1（本文前段记录 0.2.0 修复批次；0.3.0 音频、0.4.0 音频桥、0.5.0 Codex 视频与 0.5.1 新 Provider 修复见文末）
 - 验证环境：DSH 0.3.0-rc.5，Windows x64
 - 本轮范围：优先修复 WAV 正确性，再做低风险的音频质量、交付状态与元数据增强。
 
@@ -236,3 +236,17 @@ DSH `0.3.0-rc.5` 自身的限制也逐层核对过：
 - 原生 Responses `video_read` / `input_video_reference` 仍不可用于 e-flowcode；本工具是协议形状模拟，不是服务端原生视频工具。
 - `video_id` 是路径的不透明编码，不提供访问控制；仍受 `read_video` 的本地文件读取权限边界约束。
 - 缓存是进程内结果缓存，不提供跨重启索引、随机 seek 索引或逐帧缓存；不同参数即使覆盖相同帧也会按不同 key 重新解码。
+
+## 0.5.1 新建 Provider 的扩展区修复
+
+### 问题
+
+用户新建自定义 Provider `apikeyfan-gpt-lite` 后，Provider 卡片正常出现（位于 `llm-pi-ai` providers 下），但该卡片没有显示本插件的“视频输入 / 视频 / Codex”扩展区；既有 Provider 的扩展区正常。卡片槽 key（`llm-pi-ai`）和 Config schema 均正常，因此不是槽未注册或配置未加载。
+
+### 根因与修复
+
+- 组件的模型列表只取 `ctx.remote.models.catalog()` 的 `groups`。新 Provider 刚写入 settings 时，这个客户端目录可能尚未重新拉取；`groups` 没有该 Provider 时组件直接返回 `null`。
+- 面板新增 settings fallback：当 catalog 没有该 Provider 时，使用 `ctx.configForms.describe()` 的当前 `namespaces`，按 Provider 的 `settingsNs` / `settingsPath` 找到配置对象的 `models` 数组（需要时再映射为 `{id,name}`）。这样新加入的 `llm-pi-ai` Provider 无需等待 catalog 刷新即可显示模型列表和复选框。
+- 当 catalog 状态为 ready 但缺少该 Provider 时，每个卡片实例最多触发一次 `catalog.load(true)`（`useRef` 防止循环）；catalog 出错时也最多重试一次。
+- 客户端额外监听 `settings/document-updated`，与原有的 `llm/adapters-updated` 一起刷新 catalog，使新增 Provider / 模型变更后现有卡片也能及时更新。
+- 修复后客户端语法检查通过，20 项服务端测试仍全部通过。

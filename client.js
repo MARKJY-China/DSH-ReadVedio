@@ -3,7 +3,7 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
-    const { useEffect, useState, useSyncExternalStore } = React
+    const { useEffect, useRef, useState, useSyncExternalStore } = React
     const NS = 'dsh-video-read'
 
     const EN = {
@@ -153,11 +153,31 @@ window.__ModuleLoader__.load({
       if (typeof ctx.remote.$on === 'function') {
         ctx.effect(() => ctx.remote.$on('llm/adapters-updated', () => { void catalog.load(true) }),
           'dsh-video-read: refresh model catalog')
+        ctx.effect(() => ctx.remote.$on('settings/document-updated', () => { void catalog.load(true) }),
+          'dsh-video-read: refresh model catalog after settings edits')
       }
 
       const form = ctx.configForms.get('dsh-video-read')
       const subscribeForm = listener => form.subscribe(listener)
       const getFormSnapshot = () => form.getSnapshot()
+      const configuredModels = provider => {
+        try {
+          const view = ctx.configForms.describe().getSnapshot().view
+          const namespace = view?.namespaces?.find?.(candidate => candidate.ns === provider?.settingsNs)
+          let value = namespace?.value
+          for (const key of provider?.settingsPath ?? []) value = value?.[key]
+          const models = value?.models
+          if (!Array.isArray(models)) return []
+          return models
+            .filter(model => typeof model?.id === 'string' && model.id !== '')
+            .map(model => ({
+              id: model.id,
+              name: typeof model.name === 'string' && model.name !== '' ? model.name : model.id,
+            }))
+        } catch {
+          return []
+        }
+      }
 
       function VideoAccessPanel(props) {
         const providerId = props?.provider?.provider
@@ -165,10 +185,33 @@ window.__ModuleLoader__.load({
         const formState = useSyncExternalStore(subscribeForm, getFormSnapshot)
         const [pending, setPending] = useState(false)
         const [error, setError] = useState(null)
+        const reloadedMissing = useRef(false)
+        const group = typeof providerId === 'string'
+          ? catalogState.groups.find(candidate => candidate.id === providerId)
+          : undefined
+        const fallbackModels = typeof providerId === 'string' ? configuredModels(props?.provider) : []
+        const models = group !== undefined && Array.isArray(group.models) && group.models.length > 0
+          ? group.models
+          : fallbackModels
 
         useEffect(() => {
-          if (catalogState.status === 'idle' || catalogState.status === 'error') void catalog.load()
-        }, [catalogState.status])
+          if (typeof providerId !== 'string' || providerId === '') return
+          if (catalogState.status === 'idle') {
+            void catalog.load()
+            return
+          }
+          if (catalogState.status === 'error' && !reloadedMissing.current) {
+            reloadedMissing.current = true
+            void catalog.load(true)
+            return
+          }
+          if (catalogState.status === 'ready'
+            && (group === undefined || !Array.isArray(group.models) || group.models.length === 0)
+            && !reloadedMissing.current) {
+            reloadedMissing.current = true
+            void catalog.load(true)
+          }
+        }, [providerId, catalogState.status, group])
 
         if (typeof providerId !== 'string' || providerId === '') return null
         if (formState.status !== 'ready') {
@@ -177,8 +220,7 @@ window.__ModuleLoader__.load({
           }
           return null
         }
-        const group = catalogState.groups.find(candidate => candidate.id === providerId)
-        if (group === undefined || !Array.isArray(group.models) || group.models.length === 0) {
+        if (models.length === 0) {
           if (catalogState.status === 'error') {
             return h('p', { role: 'alert', style: STYLE.error }, t('catalogError'))
           }
@@ -226,7 +268,7 @@ window.__ModuleLoader__.load({
         return h('fieldset', { style: STYLE.fieldset, 'aria-label': t('title') }, [
           h('legend', { key: 'legend', style: STYLE.legend }, t('title')),
           h('p', { key: 'hint', style: STYLE.hint }, t('hint')),
-          h('ul', { key: 'list', style: STYLE.list }, group.models.map(model => {
+          h('ul', { key: 'list', style: STYLE.list }, models.map(model => {
             const key = keyOf(model)
             const videoChecked = videoModels.includes(key)
             return h('li', { key, style: STYLE.row }, [

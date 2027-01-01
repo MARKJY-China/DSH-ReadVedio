@@ -30,6 +30,8 @@
 
 安装或更新后，打开 **设置 → 模型**。每个 Provider 卡片内的 **视频输入** 区会列出该 Provider 的可路由模型：先勾选 **视频**，随后会出现 **Codex**；勾选 Codex 后，该 provider/model 会在下一次模型步骤获得 `video_read` 工具。选择保存在插件配置的 `videoModels` / `codexModels`（`provider/model` 字符串数组）中，并由 DSH 的模型设置保存流程持久化。
 
+如果刚添加的 Provider 还没进入模型目录，面板会回退读取该 Provider 在 settings 中已配置的 `models` 列表，并在 `settings/document-updated` 后刷新目录；无需重启或重新打开插件。
+
 DSH 原版的文本/图片复选框属于核心 UI，没有逐模型插件插槽；本插件使用 Models 设置页官方开放的 `settings.models.provider-card` 扩展区，因此不会修改 DSH 本体，也不会伪装原版 `inputModalities`。
 
 本插件在 Windows x64 上随依赖安装 FFmpeg 和 ffprobe，不需要系统 PATH。解析顺序是：

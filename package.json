@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-video-read",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "private": true,
   "description": "Read local video metadata, timestamped frames and audio with read_video; add model-level Video/Codex permissions and a Codex-shaped video_read tool for any DSH model.",
   "type": "module",

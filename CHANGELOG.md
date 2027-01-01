@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.1 — 2027-01-02
+
+- Fixed newly added providers (for example a custom `llm-pi-ai` route) not showing the Video / Codex extension. The provider card now falls back to the provider's configured models from the settings namespace when `models.catalog()` has not caught up, reloads an empty catalog group once, and refreshes the catalog after `settings/document-updated`.
+- Avoided a possible catalog retry loop on failed catalog reads by allowing one error retry per card mount.
+
 ## 0.5.0 — 2027-01-02
 
 - Added model-level Video / Codex permissions in the Models settings page. Every provider card gets a Video input extension listing all routable models; checking Video reveals Codex, and checking both persists `videoModels` / `codexModels` and exposes the new `video_read` tool for that provider/model. The core text/image checkboxes are untouched.
