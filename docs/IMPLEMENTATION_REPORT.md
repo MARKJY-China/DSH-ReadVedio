@@ -152,7 +152,7 @@ DSH `0.3.0-rc.5` 自身的限制也逐层核对过：
   - 卸载时通过 `ctx.effect` 恢复 adapter 的 `streamWithSnapshot`。
 - `index.js`：在 `inputModalities` 没有 audio 时再调用 `audioBridge.supports(provider, model)`；命中则返回 `audio_input_supported: true`、`transport: "pi-ai-audio-bridge"`，否则保持 false/unknown 和原有降级原因。直接由 DSH 声明 audio 的路径新增 `transport: "dsh-audio-block"`。
 - `video-tool.js`：`audio.delivery` 新增 `transport`；`effective_mode`、`delivery_status`、回退原因和内联上限语义与 0.3.0 相同。
-- `C:\Users\Administrator\.dsh\profiles\desktop\cordis.patch.yml`：只把 `llm-pi-ai.providers.efgpt-free.api` 从 `openai-completions` 改为 `openai-responses`（`baseURL`、`apiKeyEnv` 与模型列表不变）。改前的完整备份在 `.work/cordis.patch.before-efgpt-audio.yml`（临时文件，不随包发布）。
+- `C:\Users\Administrator\.dsh\profiles\desktop\cordis.patch.yml`：只把 `llm-pi-ai.providers.efgpt-free.api` 从 `openai-completions` 改为 `openai-responses`（`baseURL`、`apiKeyEnv` 与模型列表不变）。改前的完整备份留在同目录的 `cordis.patch.before-efgpt-audio.bak`（不随包发布）。
 - 回退方法：把 profile 中上述 `api` 改回 `openai-completions`。桥的 `supports()` 会因实际协议不匹配自动禁用，`read_video` 自动回到 `attachment_only`。回退前的有效 profile 片段：
 
   ```yaml
