@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Local video reader",
-    "description": "Adds the read_video tool to every DSH model. It reads a local video in place: get rich metadata, then read a time range as timestamped JPEG frames and a validated WAV audio attachment. Audio quality/track options include balanced, speech, original and explicit sample rate/channels; delivery is attachment-only and reported explicitly. Use it with any vision-capable model. FFmpeg and ffprobe are bundled for Windows x64; DSH_FFMPEG/DSH_FFPROBE or PATH can override them. The subscription plugin's video_read tool is not changed."
+    "description": "Adds the read_video tool to every DSH model. It reads a local video in place: get rich metadata, then read a time range as timestamped JPEG frames and audio. Audio quality/track options include balanced, speech, original and explicit sample rate/channels. When the active model advertises audio input (for example ChatGPT API / GPT-6.3 Astra via the subscription plugin), audio is delivered as native input_audio; otherwise it returns a validated WAV attachment. Delivery mode is reported explicitly. FFmpeg and ffprobe are bundled for Windows x64; DSH_FFMPEG/DSH_FFPROBE or PATH can override them. The subscription plugin's video_read tool is not changed."
   }
 }

@@ -1,6 +1,6 @@
 # 本地视频读取
 
-为 DSH 的所有模型添加通用 **`read_video`** 工具：先读取本地视频元数据，再按时间段抽取带时间戳的 JPEG 画面和 WAV 音轨。它从 `@eddyskywalker/dsh-chatgpt-subscription` 的本地 `video_read` 实现中提取，但不再依赖订阅线路、ChatGPT API 或 GPT-6.3 Astra。
+为 DSH 的所有模型添加通用 **`read_video`** 工具：先读取本地视频元数据，再按时间段抽取带时间戳的 JPEG 画面和 WAV 音轨。读取核心从 `@eddyskywalker/dsh-chatgpt-subscription` 的本地 `video_read` 实现中提取，本身不依赖订阅线路；若当前模型声明了音频输入（例如订阅插件的 ChatGPT API → GPT-6.3 Astra），工具会把音轨作为原生 `input_audio` 交付，否则回退 WAV 附件。
 
 ## 与原插件的区别
 
@@ -14,6 +14,7 @@
 - 按时间范围抽帧，返回按时间排序的图片附件；默认 1 fps、默认最多 10 秒。
 - 可选返回标准 RIFF/WAV 音轨附件；默认 `balanced`（24 kHz 单声道 16-bit PCM），另可选 `speech`、`original` 或自定义采样率/声道数。
 - 可选选择音轨；元数据列出从 0 开始的 `track` 与容器 `stream_index`。
+- 自动按当前模型声明的输入模态选择音频交付：`auto` 在支持音频时返回原生 `audio` 块，否则回退 WAV 附件；`native` 强制要求，`attachment` 强制文件。原生路径已对 ChatGPT API → GPT-6.3 Astra 实测。
 - 支持指定帧宽高、裁剪区域和帧率。
 - 单次最多 64 帧、300 秒音轨，帧率最高 8 fps，帧长边最高 2048 px。
 - 不复制原视频；只把请求范围内的帧和音轨保存为 DSH 附件。
@@ -89,21 +90,25 @@
 - `quality: "speech"`：16 kHz、单声道，面向语音内容。
 - `quality: "original"`：保留源音轨的采样率与声道数，仍解码为 16-bit PCM WAV（有损源编码不会恢复为无损）。
 - 显式 `sample_rate`（8000–192000）和 `channels`（1–8）覆盖预设；`track` 从 0 开始，是音轨序号，不是容器流号。
-- `mode: "auto"` 或 `"attachment"`：当前独立工具只交付 WAV 附件。返回值中的 `audio.delivery` 会写明 `requested_mode`、`effective_mode`、`delivery_status: "attachment_only"`、`fallback_reason` 与 `audio_input_supported: null`。这只说明工具交付了附件，**不代表模型已经听到声音**。
-- `mode: "native"` 会明确报错，不会偷偷降级；原生音频输入不在当前普通 DSH 工具链路的能力范围内。
+- `mode: "auto"`（默认）：当前模型/线路的 `inputModalities` 含 `audio` 且 WAV 未超过内联上限时，返回原生音频块并发送 `input_audio`；否则回退为 WAV 文件附件。`audio.delivery` 写明 `requested_mode`、`effective_mode`（`native` 或 `attachment`）、`delivery_status`、`fallback_reason`、`audio_input_supported`，以及探测到的 `provider`/`model`。
+- `mode: "native"`：强制原生交付。模型不支持、能力未知或音频过大时返回明确错误，不会偷偷降级。`mode: "attachment"`：始终只返回 WAV 文件。
+- 原生交付成功时 `effective_mode: "native"`、`delivery_status: "native_audio_block_returned"`、`audio_input_supported: true`。工具结果包含原生 `audio` 块和一条 `audio_read result:` 兼容标记；订阅插件的 `chatgpt-api` 适配器把该块投影为用户音频消息并序列化为 `input_audio`。同时保留 `file` 块以兼容旧调用。
+- 原生内联上限与订阅插件一致：整个 base64 data URL 不超过 50 MiB（对 `audio/wav` 约 39.3 MB 原始 WAV）。超限时 `auto` 回退，`native` 报错；可缩短范围或改用 `balanced`/`speech`。
 - `audio.format` 返回实际输出的采样率、声道数、位深、采样帧数和时长；`audio.source` 与 `audio.conversions` 披露源采样率/声道以及是否重采样或混声道。
 
 ### 输出
 
-工具先返回一段 `read_video result: ...` 的 JSON 摘要，随后附带按时间排序的 JPEG 图片块。请求音轨时还会附带一个 `file` 块，指向保存下来的 WAV 文件，并在摘要中给出 `quality`、`track`、`format`、`source`、`conversions` 和 `delivery`。没有原生音频输入的模型可以通过其他文件工具读取该 WAV，或让支持音频的模型处理它；当前工具不会声称模型已经听到声音。
+工具先返回一段 `read_video result: ...` 的 JSON 摘要，随后附带按时间排序的 JPEG 图片块。请求音轨时，支持音频的模型在 `auto` 下会收到原生 `audio` 块（订阅插件随后把它投影为 `input_audio`）；不支持时只附带 `file` 块和摘要。摘要中给出 `quality`、`track`、`format`、`source`、`conversions` 和 `delivery`。`delivery` 是模型是否具备原生音频路径的可观测状态；没有 `native` 交付时不要声称模型听到了声音。
 
 ## 兼容性与限制
 
-- 已验证环境：DSH `0.3.0-rc.5`、Windows x64。
+- 已验证环境：DSH `0.3.0-rc.5`、Windows x64；原生音频已对 ChatGPT API / GPT-6.3 Astra 通过隐藏短语盲测；非音频模型（DeepSeek V4.1 Flash）自动回退为附件。
 - 帧以普通图片块返回，因此抽帧需要所选模型支持图片输入。纯文本模型仍可使用 `metadata_only=true`。
 - 插件自身不发起网络请求。工具返回的帧、摘要和音频附件会按 DSH 的正常上下文流程交给当前模型；请只读取有权交给该模型的视频。
+- 原生音频要求当前模型/线路在 `inputModalities` 中声明 `audio`。原生 `auto` 会把音频字节内联发送给当前模型供应商；只对信任的模型/线路使用，不想发送时选 `mode: "attachment"`。
+- 原生桥接依赖订阅插件 2.14.0 的 `audio_read result:` 工具结果投影约定；若订阅插件以后更改该约定，可能需要适配。本插件不修改订阅插件。
 - 绝对路径可读取 DSH 进程有权访问的本机文件；没有额外的目录白名单。
-- 原生音频输入、多时间点/多片段、智能选帧、故事板、频谱图和缓存等更高级能力仍未实现；逐项状态见 `docs/IMPLEMENTATION_REPORT.md`。
+- 多时间点/多片段、精确帧编号/PTS、智能选帧、故事板、频谱图和缓存等更高级能力仍未实现；逐项状态见 `docs/IMPLEMENTATION_REPORT.md`。
 
 ## 开发与验证
 
@@ -111,6 +116,6 @@
 node --test test/video-read.test.js
 ```
 
-测试会使用随附 FFmpeg 生成合成视频，覆盖元数据、抽帧、音轨、WAV 块和长度检查、音频预设/转换、路径解析及范围限制。
+测试会使用随附 FFmpeg 生成合成视频，覆盖元数据、抽帧、音轨、WAV 块和长度检查、音频预设/转换、模型能力探测、原生音频块与回退、路径解析及范围限制。
 
 代码基于上游 `@eddyskywalker/dsh-chatgpt-subscription` 的 MIT 许可实现，来源与许可证见 `THIRD_PARTY_NOTICES.md`。

@@ -245,11 +245,8 @@ function normalizeAudioOptions(raw, metadata) {
     throw new VideoReadRefusal('audio must be an object.')
   }
   const mode = options.mode ?? 'auto'
-  if (mode !== 'auto' && mode !== 'attachment') {
-    if (mode === 'native') {
-      throw new VideoReadRefusal('audio.mode "native" is unavailable in the standalone DSH tool. Use "auto" or "attachment"; no native audio was delivered.')
-    }
-    throw new VideoReadRefusal('audio.mode must be "auto" or "attachment".')
+  if (mode !== 'auto' && mode !== 'attachment' && mode !== 'native') {
+    throw new VideoReadRefusal('audio.mode must be "auto", "native" or "attachment".')
   }
   const quality = options.quality ?? 'balanced'
   if (quality !== 'original' && !Object.hasOwn(AUDIO_QUALITY_SPECS, quality)) {

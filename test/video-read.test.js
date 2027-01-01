@@ -4,7 +4,13 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply } from '../index.js'
-import { createReadVideoTool, READ_VIDEO_SUMMARY_PREFIX } from '../video-tool.js'
+import {
+  AUDIO_READ_BRIDGE_PREFIX,
+  MAX_NATIVE_WAV_BYTES,
+  NATIVE_AUDIO_MEDIA_TYPE,
+  READ_VIDEO_SUMMARY_PREFIX,
+  createReadVideoTool,
+} from '../video-tool.js'
 import {
   VIDEO_READ_LIMITS,
   VideoReadRefusal,
@@ -39,6 +45,15 @@ function attachments() {
       return { attachmentId: `file-${files.length}`, name: input.name, bytes: input.data.byteLength }
     },
   }
+}
+
+function audioCapability(supported, reason) {
+  return async () => ({
+    audio_input_supported: supported,
+    provider: 'chatgpt-api',
+    model: 'gpt-6.3-astra',
+    ...(reason === undefined ? {} : { reason }),
+  })
 }
 
 before(async () => {
@@ -179,15 +194,15 @@ test('audio quality presets preserve or convert sample rate and channels and exp
   }
 })
 
-test('unsupported native audio and invalid audio options fail explicitly instead of pretending to hear', async () => {
+test('native audio mode is accepted and invalid audio options fail explicitly', async () => {
   const tool = createReadVideoTool(attachments())
   const metadata = (await tool.execute(
     { path: video, metadata_only: true },
     { signal: new AbortController().signal },
   )).metadata
-  assert.throws(
-    () => normalizeVideoRead({ modalities: ['audio'], audio: { mode: 'native' } }, metadata),
-    error => error instanceof VideoReadRefusal && error.message.includes('native'),
+  assert.equal(
+    normalizeVideoRead({ modalities: ['audio'], audio: { mode: 'native' } }, metadata).audio.mode,
+    'native',
   )
   assert.throws(
     () => normalizeVideoRead({ modalities: ['audio'], audio: { track: 1 } }, metadata),
@@ -203,6 +218,102 @@ test('unsupported native audio and invalid audio options fail explicitly instead
   )
   assert.equal(overridden.audio.sample_rate, 22_050)
   assert.equal(overridden.audio.channels, 2)
+})
+
+test('auto delivers a native audio block and bridge marker when the model advertises audio input', async () => {
+  const files = attachments()
+  const tool = createReadVideoTool(files, { resolveAudioCapability: audioCapability(true) })
+  const value = await tool.execute(
+    { path: video, start_seconds: 0, end_seconds: 1, modalities: ['audio'], audio: { quality: 'balanced' } },
+    { signal: new AbortController().signal },
+  )
+  assert.equal(value.audio.delivery.requested_mode, 'auto')
+  assert.equal(value.audio.delivery.effective_mode, 'native')
+  assert.equal(value.audio.delivery.delivery_status, 'native_audio_block_returned')
+  assert.equal(value.audio.delivery.fallback_reason, null)
+  assert.equal(value.audio.delivery.audio_input_supported, true)
+  assert.equal(value.audio.delivery.provider, 'chatgpt-api')
+  assert.equal(value.audio.delivery.model, 'gpt-6.3-astra')
+  assert.equal(value.audio.native_attachment.mediaType, NATIVE_AUDIO_MEDIA_TYPE)
+  assert.equal(value.audio.native_attachment.origin, 'dsh-file')
+  assert.equal(value.audio.native_attachment.bytes, files.files[0].data.byteLength)
+  assert.ok(MAX_NATIVE_WAV_BYTES > 30_000_000)
+
+  const content = tool.output.render({}, value)
+  const audioBlocks = content.filter(block => block.type === 'audio')
+  assert.equal(audioBlocks.length, 1)
+  assert.equal(audioBlocks[0].attachment.mediaType, NATIVE_AUDIO_MEDIA_TYPE)
+  assert.equal(content.filter(block => block.type === 'file').length, 1)
+  const bridge = content.find(block => block.type === 'text' && block.text.startsWith(AUDIO_READ_BRIDGE_PREFIX))
+  assert.ok(bridge)
+  const parsed = JSON.parse(bridge.text.slice(AUDIO_READ_BRIDGE_PREFIX.length))
+  assert.equal(parsed.source, 'read_video')
+  assert.equal(parsed.start_seconds, 0)
+  assert.equal(parsed.end_seconds, 1)
+})
+
+test('explicit native audio fails clearly when the model is unsupported or unverified', async () => {
+  for (const supported of [false, null]) {
+    const files = attachments()
+    const tool = createReadVideoTool(files, {
+      resolveAudioCapability: audioCapability(
+        supported,
+        supported === false ? 'model_does_not_advertise_audio_input' : 'model_info_unavailable',
+      ),
+    })
+    await assert.rejects(
+      () => tool.execute(
+        { path: video, start_seconds: 0, end_seconds: 1, modalities: ['audio'], audio: { mode: 'native' } },
+        { signal: new AbortController().signal },
+      ),
+      error => error.code === (supported === false
+        ? 'VIDEO_READ_AUDIO_NATIVE_UNSUPPORTED'
+        : 'VIDEO_READ_AUDIO_NATIVE_UNVERIFIED')
+        && error.message.includes('audio'),
+    )
+    assert.equal(files.files.length, 0)
+  }
+})
+
+test('auto audio falls back to an attachment when the model lacks audio input', async () => {
+  const files = attachments()
+  const tool = createReadVideoTool(files, {
+    resolveAudioCapability: audioCapability(false, 'model_does_not_advertise_audio_input'),
+  })
+  const value = await tool.execute(
+    { path: video, start_seconds: 0, end_seconds: 1, modalities: ['audio'] },
+    { signal: new AbortController().signal },
+  )
+  assert.equal(value.audio.delivery.requested_mode, 'auto')
+  assert.equal(value.audio.delivery.effective_mode, 'attachment')
+  assert.equal(value.audio.delivery.delivery_status, 'attachment_only')
+  assert.equal(value.audio.delivery.fallback_reason, 'model_does_not_advertise_audio_input')
+  assert.equal(value.audio.delivery.audio_input_supported, false)
+  const content = tool.output.render({}, value)
+  assert.equal(content.filter(block => block.type === 'audio').length, 0)
+  assert.equal(content.filter(block => block.type === 'file').length, 1)
+})
+
+test('auto falls back and native errors when the WAV exceeds the native inline limit', async () => {
+  const options = {
+    resolveAudioCapability: audioCapability(true),
+    maxNativeAudioBytes: 1000,
+  }
+  const files = attachments()
+  const autoTool = createReadVideoTool(files, options)
+  const value = await autoTool.execute(
+    { path: video, start_seconds: 0, end_seconds: 1, modalities: ['audio'] },
+    { signal: new AbortController().signal },
+  )
+  assert.equal(value.audio.delivery.effective_mode, 'attachment')
+  assert.equal(value.audio.delivery.fallback_reason, 'audio_exceeds_native_inline_limit')
+  await assert.rejects(
+    () => autoTool.execute(
+      { path: video, start_seconds: 0, end_seconds: 1, modalities: ['audio'], audio: { mode: 'native' } },
+      { signal: new AbortController().signal },
+    ),
+    error => error.code === 'VIDEO_READ_AUDIO_TOO_LARGE',
+  )
 })
 
 test('RIFF chunk walking accepts optional LIST/JUNK chunks and odd-length padding', () => {
@@ -265,6 +376,56 @@ test('the plugin registers read_video and resolves relative paths from the sessi
     { signal: new AbortController().signal, agent: { session: { cwd: directory } } },
   )
   assert.equal(value.path, video)
+})
+
+test('the plugin resolves the current route audio capability through llm.resolveModelInfo', async () => {
+  let registered
+  const calls = []
+  const files = attachments()
+  const ctx = {
+    attachments: files,
+    get(name) {
+      if (name === 'llm') {
+        return {
+          async resolveModelInfo(provider, model, signal) {
+            calls.push({ provider, model, signal })
+            return { provider, model, inputModalities: ['text', 'image', 'audio'] }
+          },
+        }
+      }
+      if (name === 'workingDirectory') return { get: session => session.cwd }
+      return undefined
+    },
+    tools: {
+      register(tool) {
+        registered = tool
+        return () => {}
+      },
+    },
+    effect(setup) {
+      return setup()
+    },
+  }
+  apply(ctx)
+  const signal = new AbortController().signal
+  const value = await registered.execute(
+    { path: video, start_seconds: 0, end_seconds: 1, modalities: ['audio'] },
+    {
+      signal,
+      agent: {
+        session: {
+          cwd: directory,
+          requestContext: () => ({ provider: 'chatgpt-api', model: 'gpt-6.3-astra' }),
+        },
+      },
+    },
+  )
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].provider, 'chatgpt-api')
+  assert.equal(calls[0].model, 'gpt-6.3-astra')
+  assert.equal(calls[0].signal, signal)
+  assert.equal(value.audio.delivery.effective_mode, 'native')
+  assert.equal(value.audio.delivery.audio_input_supported, true)
 })
 
 test('range limits reject oversized frame and audio requests with a readable reason', () => {

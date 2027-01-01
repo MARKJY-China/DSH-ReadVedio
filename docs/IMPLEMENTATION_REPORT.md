@@ -1,9 +1,11 @@
 # read_video 优化实施报告
 
 - 日期：2027-01-01
-- 插件版本：0.2.0
+- 插件版本：0.3.0（本文前段记录 0.2.0 修复批次，0.3.0 原生音频批次见文末）
 - 验证环境：DSH 0.3.0-rc.5，Windows x64
 - 本轮范围：优先修复 WAV 正确性，再做低风险的音频质量、交付状态与元数据增强。
+
+> **0.3.0 更新**：A03 原生音频输入已针对 ChatGPT API / GPT-6.3 Astra 实现并完成隐藏短语实机验证。下文标注“0.2.0 未实施”的 A03 / T03 属于基线记录；当前状态见文末“0.3.0 原生音频输入链路”。
 
 ## 现状 → 证据 → 模块 → 最小改动 → 验收
 
@@ -36,7 +38,7 @@
 
 命令：`node --test test/video-read.test.js`
 
-- 9 项全部通过（0 失败）。
+- 0.2.0 批次 9 项全部通过（0 失败）；0.3.0 当前 14 项全部通过。
 - 新增/覆盖：1 秒纯音频 WAV 头、2 秒帧+音频、标准库可读的 RIFF/data 长度、LIST/JUNK 可选块与奇数填充、不可用的 `native` 模式、无效音轨、音频参数缺少 `audio` modality、`balanced`/`speech`/`original` 的采样率与声道、转换标志、delivery 字段、路径解析、范围限制。
 - 人工独立检查：Python `wave.open` 对 1 秒输出得到 `getnframes() == 24000`，逐块读出的真实帧数也是 24,000；RIFF=48,070，`data`=48,000。
 - 固定测试素材在测试创建时由随附 FFmpeg 生成，不使用用户的私人视频。
@@ -56,7 +58,7 @@
 | --- | --- | --- |
 | T01 WAV 回归 | 通过 | 1 秒、2 秒、纯音频、帧+音频。 |
 | T02 WAV 可选块 | 通过（解析器） | 真实 FFmpeg 输出含 LIST；另构造 JUNK/LIST 奇数长度块。 |
-| T03 原生音频交付 | 未实施 | 独立通用工具只能返回附件；不支持时明确 `attachment_only`，`native` 明确失败。 |
+| T03 原生音频交付 | 0.2.0 未实施；0.3.0 已通过（见文末） | 独立通用工具当时只能返回附件；0.3.0 已针对 chatgpt-api / GPT-6.3 Astra 完成原生音频实测。 |
 | T04 声道与采样率 | 部分通过 | 48 kHz 双声道 → 预设/原质量与转换标志已验证；没有单独构造左右不同提示音，也没有 passthrough。 |
 | T05–T11、T13、T14 | 未实施 | 未新增精确帧索引/PTS、智能选帧、故事板、特征/频谱、缓存或运动分析。 |
 | T12 元数据与轨道 | 部分通过 | 单音轨合成素材验证；多音轨、字幕、章节、旋转等只增加了读取逻辑，缺专门素材回归。 |
@@ -64,7 +66,7 @@
 
 ## 本轮未实施（按规格优先级）
 
-- **A03 原生音频链路**：需要逐个模型适配器验证；独立 DSH 工具没有通用原生音频内容块。本插件不伪造这一能力，不静默把附件宣称为已听到。
+- **A03 原生音频链路（0.2.0 基线）**：0.3.0 已针对 chatgpt-api / GPT-6.3 Astra 实现，见文末；其余线路尚未逐一实测。
 - **A04/A07 多时间点、精确帧编号、真实 PTS**：旧 `timestamp_seconds` 仍是按请求区间计算的计划采样时刻，不是从解码帧读取的原始 PTS；不能把本轮改动理解为已实现精确帧定位。
 - **A05/A06/A08/A10/A11**：场景/运动自适应选帧、去重、故事板、紧凑文本和频谱/特征分析仍待实现。
 - **A13–A15**：长片分页、索引缓存、运动轨迹/光流尚未实现。
@@ -73,3 +75,42 @@
 ## 回退
 
 本轮没有改变默认调用语义。可通过停用 `@local/dsh-video-read` 插件立即回退；文件可从 0.1.0 的 `read_video` 实现恢复。WAV 修复不引入新网络请求或新的付费服务。
+
+## 0.3.0 原生音频输入链路
+
+### 源码定位与改动
+
+1. DSH 的 `llm.resolveModelInfo(provider, model)` 返回模型元数据；订阅插件 2.14.0 的 `chatgpt-api` 适配器在 `modelInfo()` 中为 `gpt-6.3-astra` 等模型把 `audio` 加入 `inputModalities`。
+2. `read_video` 在本次调用的 session `requestContext()` / `requestHeader().config` 取得当前 `provider` / `model`，再调用 `resolveModelInfo()` 检查 `inputModalities.includes('audio')`。
+3. 有音频能力时，`read_video` 输出原生 `audio` 内容块：
+
+   ```json
+   {"type":"audio","attachment":{"attachmentId":"…","mediaType":"audio/wav","bytes":48078,"name":"video-audio-0.000-1.000s.wav","origin":"dsh-file"}}
+   ```
+
+   同一工具结果还会附带一条 `audio_read result: {"source":"read_video","start_seconds":…,"end_seconds":…}` 文本标记。订阅插件的 `projectAudioReadHistory()` 以该前缀识别工具结果中的音频，把 `audio` 块搬到新的用户音频消息；随后 `chatgpt-api` 适配器的 `messageContent()` / `audioInputParts()` 将它序列化为 Responses API 的 `input_audio`（base64 data URL）。普通 `file` 块仍保留，旧调用和附件访问不受影响。
+4. 没有音频能力、能力无法确认、或 WAV 超过订阅插件 50 MiB data URL 限制时，`auto` 回退到 `attachment_only` 并写明 `fallback_reason`；`audio.mode: "native"` 分别以 `VIDEO_READ_AUDIO_NATIVE_UNSUPPORTED`、`VIDEO_READ_AUDIO_NATIVE_UNVERIFIED` 或 `VIDEO_READ_AUDIO_TOO_LARGE` 明确失败，不伪造听觉结果。
+5. 新增 `audio.delivery` 字段包含 `requested_mode`、`effective_mode`、`delivery_status`、`fallback_reason`、`audio_input_supported`、`provider`、`model`。原生成功时为 `effective_mode: "native"`、`delivery_status: "native_audio_block_returned"`、`audio_input_supported: true`。
+
+### 实机验证
+
+- 测试素材：160×90 的纯色视频，配以 Windows SAPI 合成的隐藏英文短语，文件名为通用的 `native-audio-blind-01.mp4`；提示词、文件名和工具摘要都没有包含该短语。
+- 通过一个临时探针工具（不随仓库发布）实际调用 `read_video`，再通过 DSH `llm.stream` 调用 `chatgpt-api` / `gpt-6.3-astra`。返回：
+
+  - `model_input_modalities: ["text","image","audio"]`
+  - `delivery`: `requested_mode: "auto"`, `effective_mode: "native"`, `delivery_status: "native_audio_block_returned"`, `audio_input_supported: true`, `fallback_reason: null`, `provider: "chatgpt-api"`, `model: "gpt-6.3-astra"`
+  - `audio_format`: WAV PCM16，24,000 Hz，单声道，83,968 帧，3.498667 秒
+  - `content_types`: `["text","text","audio","file"]`；`bridge_text`: `audio_read result: {"source":"read_video","start_seconds":0,"end_seconds":10}`
+  - 模型回答：`The hidden phrase is silver comet seven.`（`finish.kind: "stop"`，`inputTokens: 698`, `outputTokens: 12`）
+
+  盲测能够转写出仅在音频中出现的短语，证明原生音频经 DSH/订阅插件链路真正抵达模型，而不只是文件附件。
+- 对照：实际 DSH 的 DeepSeek V4.1 Flash（provider `rainyun-pro`）返回 `audio_input_supported: false`、`effective_mode: "attachment"`、`delivery_status: "attachment_only"`、`fallback_reason: "model_does_not_advertise_audio_input"`，没有收到可听音频，符合预期。
+- 自动测试：`node --test test/video-read.test.js` 14 项全部通过；新增能力探测、原生 audio 块、桥接标记、显式 native 失败、自动回退与内联大小限制用例。
+- 首次探针运行因测试脚本中的 assistant 消息缺少 DSH 必需的 `source` 元数据而报错；补齐测试消息结构后通过，未修改或绕过订阅插件。
+
+### 已知边界
+
+- 原生链路只在 DSH 0.3.0-rc.5 + 订阅插件 2.14.0 的 `chatgpt-api` / GPT-6.3 Astra 上实测；其他线路若也把 `audio` 列入 `inputModalities` 会走同一路径，但未逐一做端到端盲测。
+- `chatgpt-api` 的桥接依赖订阅插件把 `audio_read result:` 工具结果中的音频块投影为 `input_audio` 的约定（2.14.0 已核对）；若订阅插件以后更改该实现，可能需要更新兼容标记。
+- 原生 `auto` 会把音频数据内联发送给当前模型供应商。不希望音频被发送时，应选 `audio.mode: "attachment"`；该模式只返回 WAV 附件。
+- 没有音频输入模态的模型仍只能收到附件，不能声称“听到了”。

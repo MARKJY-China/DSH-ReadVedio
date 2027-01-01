@@ -16,6 +16,19 @@ import {
 
 export const READ_VIDEO_TOOL_NAME = 'read_video'
 export const READ_VIDEO_SUMMARY_PREFIX = 'read_video result: '
+export const AUDIO_READ_BRIDGE_PREFIX = 'audio_read result: '
+export const NATIVE_AUDIO_MEDIA_TYPE = 'audio/wav'
+
+/**
+ * The subscription plugin's native audio path accepts one inline data URL up
+ * to 50 MiB, with the data-URL prefix included. Use the same conservative raw
+ * WAV bound so read_video never hands the adapter audio it would mark
+ * unavailable. The extra comment-only text below is a handoff marker that the
+ * plugin's chatgpt-api adapter recognises for tool-produced audio.
+ */
+export const MAX_NATIVE_WAV_BYTES = Math.floor(
+  (50 * 1024 * 1024 - `data:${NATIVE_AUDIO_MEDIA_TYPE};base64,`.length) / 4,
+) * 3
 
 export class ReadVideoError extends Error {
   constructor(message, code) {
@@ -74,7 +87,25 @@ function renderOutput(value) {
     const image = record(record(frame)?.image)
     if (image !== undefined) blocks.push({ type: 'image', attachment: image })
   }
-  const audioFile = record(record(v.audio)?.file)
+  const audio = record(v.audio)
+  const audioFile = record(audio?.file)
+  const nativeAttachment = record(audio?.native_attachment)
+  if (record(audio?.delivery)?.effective_mode === 'native' && nativeAttachment !== undefined) {
+    // The subscription plugin's chatgpt-api projection moves audio blocks out
+    // of a tool result only when that result looks like an audio_read result.
+    // This marker preserves the normal read_video summary while allowing the
+    // adapter to move the audio block into a user message and serialize it as
+    // input_audio. It also carries the duration used by its request budget.
+    blocks.push({
+      type: 'text',
+      text: AUDIO_READ_BRIDGE_PREFIX + JSON.stringify({
+        source: 'read_video',
+        start_seconds: v.start_seconds,
+        end_seconds: v.end_seconds,
+      }),
+    })
+    blocks.push({ type: 'audio', attachment: nativeAttachment })
+  }
   if (audioFile !== undefined) blocks.push({ type: 'file', attachment: audioFile })
   return blocks
 }
@@ -85,16 +116,102 @@ function toolError(error) {
   return undefined
 }
 
+function audioDelivery(requestedMode, capability, audioBytes, maxNativeBytes) {
+  const supported = capability?.audio_input_supported
+  const route = {
+    ...(typeof capability?.provider === 'string' ? { provider: capability.provider } : {}),
+    ...(typeof capability?.model === 'string' ? { model: capability.model } : {}),
+  }
+  const base = {
+    requested_mode: requestedMode,
+    audio_input_supported: typeof supported === 'boolean' ? supported : null,
+    ...route,
+  }
+  if (requestedMode === 'attachment') {
+    return {
+      effectiveMode: 'attachment',
+      delivery: {
+        ...base,
+        effective_mode: 'attachment',
+        delivery_status: 'attachment_only',
+        fallback_reason: null,
+      },
+    }
+  }
+  if (supported === true) {
+    if (audioBytes <= maxNativeBytes) {
+      return {
+        effectiveMode: 'native',
+        delivery: {
+          ...base,
+          effective_mode: 'native',
+          delivery_status: 'native_audio_block_returned',
+          fallback_reason: null,
+        },
+      }
+    }
+    if (requestedMode === 'native') {
+      throw new ReadVideoError(
+        `The WAV is ${audioBytes} bytes, over the ${maxNativeBytes}-byte native inline limit. `
+        + 'Request a shorter range or use quality "balanced"/"speech", or use audio.mode "auto" to fall back to a file.',
+        'VIDEO_READ_AUDIO_TOO_LARGE',
+      )
+    }
+    return {
+      effectiveMode: 'attachment',
+      delivery: {
+        ...base,
+        effective_mode: 'attachment',
+        delivery_status: 'attachment_only',
+        fallback_reason: 'audio_exceeds_native_inline_limit',
+      },
+    }
+  }
+  if (requestedMode === 'native') {
+    const where = route.provider !== undefined && route.model !== undefined
+      ? ` (${route.provider}/${route.model})`
+      : ''
+    if (supported === false) {
+      throw new ReadVideoError(
+        `Native audio was requested, but this model${where} does not advertise audio input. `
+        + 'Use audio.mode "auto" or "attachment" to receive the WAV as a file.',
+        'VIDEO_READ_AUDIO_NATIVE_UNSUPPORTED',
+      )
+    }
+    throw new ReadVideoError(
+      `Native audio was requested, but this tool could not verify audio-input support${where}. `
+      + 'Use audio.mode "auto" or "attachment" for an explicit attachment fallback.',
+      'VIDEO_READ_AUDIO_NATIVE_UNVERIFIED',
+    )
+  }
+  return {
+    effectiveMode: 'attachment',
+    delivery: {
+      ...base,
+      effective_mode: 'attachment',
+      delivery_status: 'attachment_only',
+      fallback_reason: typeof capability?.reason === 'string' && capability.reason !== ''
+        ? capability.reason
+        : 'audio_input_capability_unknown',
+    },
+  }
+}
+
 export function createReadVideoTool(files, options = {}) {
   const resolvePath = options.resolvePath ?? (value => value)
+  const resolveAudioCapability = options.resolveAudioCapability
+    ?? (async () => ({ audio_input_supported: null, reason: 'audio_input_capability_unknown' }))
+  const maxNativeAudioBytes = options.maxNativeAudioBytes ?? MAX_NATIVE_WAV_BYTES
 
   return {
     name: READ_VIDEO_TOOL_NAME,
     description: 'Inspect a local video. First call with metadata_only=true to learn duration_seconds, width, height, '
       + 'source_fps, has_audio and available audio_tracks. Then read a time range: frames are sampled at fps from '
       + 'start_seconds up to (not including) end_seconds and returned as images in chronological order. Add "audio" '
-      + 'to modalities to also receive the soundtrack as a WAV file attachment; see the audio options for quality '
-      + 'and track selection. Skim long videos at a low fps, then revisit short ranges '
+      + 'to modalities to return the soundtrack. When the active model advertises audio input, the audio is '
+      + 'delivered natively (input_audio); otherwise it falls back to a WAV file attachment. Use audio.mode to '
+      + 'require native delivery or force attachment. See the audio options for quality and track selection. '
+      + 'Skim long videos at a low fps, then revisit short ranges '
       + `at a higher fps or with a crop for detail. One call returns at most ${VIDEO_READ_LIMITS.maxFrames} frames and `
       + `${VIDEO_READ_LIMITS.maxAudioSeconds} s of audio.`,
     parameters: {
@@ -135,9 +252,9 @@ export function createReadVideoTool(files, options = {}) {
         audio: {
           type: 'object',
           additionalProperties: false,
-          description: 'Options when modalities includes "audio". The standalone tool delivers audio only as a WAV attachment; mode "native" is explicitly unsupported. Defaults: mode "auto", quality "balanced" (24 kHz mono), track 0. "original" keeps the source track sample rate and channel count; "speech" is 16 kHz mono. Explicit sample_rate/channels override the preset. track is a zero-based audio track index, not the container stream index.',
+          description: 'Options when modalities includes "audio". Defaults: mode "auto", quality "balanced" (24 kHz mono), track 0. "auto" delivers native audio when the current model advertises audio input and the WAV fits the inline limit; otherwise it reports why it falls back to a WAV attachment. "native" requires native delivery and fails if unavailable; "attachment" always returns a file. "original" keeps the source track sample rate and channel count; "speech" is 16 kHz mono. Explicit sample_rate/channels override the preset. track is a zero-based audio track index, not the container stream index.',
           properties: {
-            mode: { type: 'string', enum: ['auto', 'attachment'] },
+            mode: { type: 'string', enum: ['auto', 'native', 'attachment'] },
             quality: { type: 'string', enum: ['balanced', 'speech', 'original'] },
             track: { type: 'integer', description: 'Zero-based audio track index. Use metadata audio_tracks[].track; the container stream index is reported separately.' },
             sample_rate: { type: 'integer', description: 'Output sample rate in Hz (8000–192000). Overrides the quality preset.' },
@@ -246,6 +363,17 @@ export function createReadVideoTool(files, options = {}) {
         frames.push({ timestamp_seconds: frame.timestamp_seconds, image })
       }
 
+      let audioCapability = { audio_input_supported: null, reason: 'audio_input_capability_unknown' }
+      if (request.modalities.includes('audio') && read.audio !== undefined) {
+        try {
+          const resolved = await resolveAudioCapability(exec, signal)
+          if (record(resolved) !== undefined) audioCapability = resolved
+        } catch (error) {
+          if (signal?.aborted === true) throw error
+          audioCapability = { audio_input_supported: null, reason: 'audio_input_capability_probe_failed' }
+        }
+      }
+
       const notes = []
       let audio
       if (request.modalities.includes('audio')) {
@@ -255,8 +383,22 @@ export function createReadVideoTool(files, options = {}) {
           notes.push('This DSH cannot store the soundtrack, so no audio is returned.')
         } else {
           const name = `video-audio-${read.audio.start_seconds.toFixed(3)}-${read.audio.end_seconds.toFixed(3)}s.wav`
-          const stored = await files.saveFile({ data: read.audio.data, name })
           const audioOptions = request.audio ?? { mode: 'auto', quality: 'balanced', track: 0, sample_rate: 24000, channels: 1 }
+          const audioBytes = read.audio.data.byteLength
+          const deliveryChoice = audioDelivery(
+            audioOptions.mode,
+            audioCapability,
+            audioBytes,
+            maxNativeAudioBytes,
+          )
+          const stored = await files.saveFile({ data: read.audio.data, name })
+          const nativeAttachment = {
+            attachmentId: stored.attachmentId,
+            mediaType: NATIVE_AUDIO_MEDIA_TYPE,
+            bytes: stored.bytes,
+            name: stored.name ?? name,
+            origin: 'dsh-file',
+          }
           const sourceTrack = Array.isArray(metadata.audio_tracks) ? metadata.audio_tracks[audioOptions.track] : undefined
           const outFormat = read.audio.format ?? {}
           const outSampleRate = outFormat.sampleRate ?? audioOptions.sample_rate
@@ -265,6 +407,7 @@ export function createReadVideoTool(files, options = {}) {
             start_seconds: read.audio.start_seconds,
             end_seconds: read.audio.end_seconds,
             file: stored,
+            native_attachment: nativeAttachment,
             quality: audioOptions.quality,
             track: audioOptions.track,
             ...(audioOptions.stream_index !== undefined ? { stream_index: audioOptions.stream_index } : {}),
@@ -289,13 +432,7 @@ export function createReadVideoTool(files, options = {}) {
               resampled: sourceTrack?.sample_rate == null ? null : sourceTrack.sample_rate !== outSampleRate,
               channels_mixed: sourceTrack?.channels == null ? null : sourceTrack.channels !== outChannels,
             },
-            delivery: {
-              requested_mode: audioOptions.mode,
-              effective_mode: 'attachment',
-              delivery_status: 'attachment_only',
-              fallback_reason: audioOptions.mode === 'auto' ? 'native_audio_delivery_not_supported' : null,
-              audio_input_supported: null,
-            },
+            delivery: deliveryChoice.delivery,
           }
         }
       }

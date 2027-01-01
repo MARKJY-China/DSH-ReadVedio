@@ -1,8 +1,8 @@
 {
   "name": "@local/dsh-video-read",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
-  "description": "Read local video metadata, timestamped frames and audio with read_video for any DSH model.",
+  "description": "Read local video metadata, timestamped frames and audio with read_video for any DSH model; delivers native input_audio when the model supports it.",
   "type": "module",
   "repository": {
     "type": "git",

@@ -34,6 +34,51 @@ export function apply(ctx) {
     )
   }
 
-  const tool = createReadVideoTool(ctx.attachments, { resolvePath })
+  const resolveAudioCapability = async (exec, signal) => {
+    const session = exec?.agent?.session
+    let route
+    try {
+      route = session?.requestContext?.()
+    } catch {
+      // Fall back to the request header below.
+    }
+    if (route === undefined) {
+      try {
+        route = session?.requestHeader?.()?.config
+      } catch {
+        // Leave the route unknown; audio falls back to an attachment.
+      }
+    }
+    const provider = typeof route?.provider === 'string' ? route.provider : undefined
+    const model = typeof route?.model === 'string' ? route.model : undefined
+    if (provider === undefined || model === undefined) {
+      return { audio_input_supported: null, reason: 'current_route_unavailable' }
+    }
+
+    let llm
+    try {
+      llm = ctx.get('llm')
+    } catch {
+      // Treated as unavailable below.
+    }
+    if (llm === undefined || typeof llm.resolveModelInfo !== 'function') {
+      return { audio_input_supported: null, provider, model, reason: 'llm_service_unavailable' }
+    }
+    try {
+      const info = await llm.resolveModelInfo(provider, model, signal)
+      const supported = Array.isArray(info?.inputModalities) && info.inputModalities.includes('audio')
+      return {
+        audio_input_supported: supported,
+        provider,
+        model,
+        ...(supported ? {} : { reason: 'model_does_not_advertise_audio_input' }),
+      }
+    } catch (error) {
+      if (signal?.aborted === true) throw error
+      return { audio_input_supported: null, provider, model, reason: 'model_info_unavailable' }
+    }
+  }
+
+  const tool = createReadVideoTool(ctx.attachments, { resolvePath, resolveAudioCapability })
   ctx.effect(() => ctx.tools.register(tool), 'dsh-video-read: register read_video')
 }
